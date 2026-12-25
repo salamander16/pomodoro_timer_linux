@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Unit tests for the pomodoro.py logic core.
 
-Covers everything except the Tkinter GUI (spec: tests exclude the GUI):
-settings, session log, report formatting, the timer engine (countdown,
-pause/resume, period cycle, auto-start, end-of-period workflow) and the
-sound fallback chain. Runs with stdlib unittest or pytest:
+Covers everything except the GTK 4 GUI (spec: tests exclude the GUI):
+settings, session log, report formatting, report statistics (spec §5),
+the timer engine (countdown, pause/resume, period cycle, auto-start,
+end-of-period workflow) and the sound fallback chain. Runs with stdlib
+unittest or pytest:
 
     python3 -m unittest test_pomodoro -v
     pytest test_pomodoro.py
@@ -14,7 +15,7 @@ import json
 import os
 import tempfile
 import unittest
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -23,18 +24,25 @@ from pomodoro import (
     HIDDEN_TIME_TEXT,
     Period,
     PomodoroEngine,
+    ReportPreset,
     SessionEntry,
     SessionLog,
     Settings,
     SOUND_CANDIDATES,
+    compute_report,
     default_log_path,
     default_settings_path,
     format_clock,
     format_display,
     format_report,
+    gaussian_smooth_circular,
+    linear_trend,
+    linear_trend_points,
     load_settings,
     play_notification_sound,
+    preset_date_range,
     save_settings,
+    split_entry_minutes_by_hour,
 )
 
 
@@ -382,6 +390,305 @@ class TestFormatReport(unittest.TestCase):
                                            Period.FOCUS, 25)]}
         self.assertIn("1 focus session\n", format_report(one) + "\n")
         self.assertNotIn("sessions", format_report(one).splitlines()[0])
+
+
+# ---------------------------------------------------------------------------
+# Report statistics (spec §5)
+# ---------------------------------------------------------------------------
+
+class TestReportPreset(unittest.TestCase):
+    def test_display_names(self):
+        self.assertEqual(ReportPreset.display_name(ReportPreset.TODAY),
+                         "Today")
+        self.assertEqual(ReportPreset.display_name(ReportPreset.LAST_7_DAYS),
+                         "Last 7 days")
+        self.assertEqual(ReportPreset.display_name(ReportPreset.LAST_30_DAYS),
+                         "Last 30 days")
+        self.assertEqual(ReportPreset.display_name(ReportPreset.ALL_TIME),
+                         "All time")
+
+    def test_check_rejects_unknown(self):
+        with self.assertRaises(ValueError):
+            ReportPreset.check("fortnight")
+
+
+class TestSplitEntryMinutesByHour(unittest.TestCase):
+    def entry(self, start, end, minutes=25):
+        return SessionEntry("2025-01-06", start, end, Period.FOCUS, minutes)
+
+    def test_session_within_one_hour(self):
+        result = split_entry_minutes_by_hour(self.entry("09:00:00", "09:25:00"))
+        self.assertEqual(result, {9: 25.0})
+
+    def test_split_across_two_hours_is_proportional(self):
+        # 09:50-10:15: 10 min of wall time in hour 9, 15 min in hour 10
+        result = split_entry_minutes_by_hour(self.entry("09:50:00", "10:15:00"))
+        self.assertAlmostEqual(result[9], 10.0)
+        self.assertAlmostEqual(result[10], 15.0)
+        self.assertAlmostEqual(sum(result.values()), 25.0)
+
+    def test_minutes_field_distributed_not_wall_time(self):
+        # paused session: 60 min wall time (09:30-10:30) but 30 focused min
+        result = split_entry_minutes_by_hour(
+            self.entry("09:30:00", "10:30:00", minutes=30))
+        self.assertAlmostEqual(result[9], 15.0)
+        self.assertAlmostEqual(result[10], 15.0)
+        self.assertAlmostEqual(sum(result.values()), 30.0)
+
+    def test_cross_midnight_wraps_to_hour_zero(self):
+        result = split_entry_minutes_by_hour(
+            self.entry("23:50:00", "00:10:00", minutes=20))
+        self.assertAlmostEqual(result[23], 10.0)
+        self.assertAlmostEqual(result[0], 10.0)
+
+    def test_exact_hour_boundary_adds_nothing_to_next_hour(self):
+        result = split_entry_minutes_by_hour(
+            self.entry("09:00:00", "10:00:00", minutes=60))
+        self.assertEqual(result, {9: 60.0})
+
+    def test_zero_length_session_attributes_all_to_start_hour(self):
+        result = split_entry_minutes_by_hour(self.entry("09:00:00", "09:00:00"))
+        self.assertEqual(result, {9: 25.0})
+
+    def test_unparseable_start_yields_nothing(self):
+        self.assertEqual(
+            split_entry_minutes_by_hour(self.entry("bad", "09:25:00")), {})
+        self.assertEqual(
+            split_entry_minutes_by_hour(self.entry("25:00:00", "09:25:00")),
+            {})
+
+    def test_unparseable_end_attributes_all_to_start_hour(self):
+        result = split_entry_minutes_by_hour(self.entry("09:00:00", "bad"))
+        self.assertEqual(result, {9: 25.0})
+
+
+class TestPresetDateRange(unittest.TestCase):
+    def test_today(self):
+        today = date(2025, 1, 10)
+        self.assertEqual(preset_date_range(ReportPreset.TODAY, today, []),
+                         (today, today))
+
+    def test_last_7_days(self):
+        today = date(2025, 1, 10)
+        self.assertEqual(
+            preset_date_range(ReportPreset.LAST_7_DAYS, today, []),
+            (date(2025, 1, 4), today))
+
+    def test_last_30_days(self):
+        today = date(2025, 1, 30)
+        self.assertEqual(
+            preset_date_range(ReportPreset.LAST_30_DAYS, today, []),
+            (date(2025, 1, 1), today))
+
+    def test_all_time_spans_earliest_to_latest_logged_day(self):
+        dates = [date(2025, 1, 6), date(2025, 1, 20), date(2025, 1, 10)]
+        self.assertEqual(
+            preset_date_range(ReportPreset.ALL_TIME, date(2025, 2, 1), dates),
+            (date(2025, 1, 6), date(2025, 1, 20)))
+
+    def test_all_time_without_entries_is_today(self):
+        today = date(2025, 1, 10)
+        self.assertEqual(
+            preset_date_range(ReportPreset.ALL_TIME, today, []),
+            (today, today))
+
+    def test_unknown_preset_rejected(self):
+        with self.assertRaises(ValueError):
+            preset_date_range("fortnight", date(2025, 1, 10), [])
+
+
+class TestComputeReport(unittest.TestCase):
+    def entry(self, day, start, end, minutes=25, period=Period.FOCUS):
+        return SessionEntry(day, start, end, period, minutes)
+
+    def test_focus_only_breaks_excluded(self):
+        entries = [
+            self.entry("2025-01-06", "09:00:00", "09:25:00"),
+            self.entry("2025-01-06", "09:25:00", "09:30:00", minutes=5,
+                       period=Period.SHORT_BREAK),
+        ]
+        data = compute_report(entries, ReportPreset.ALL_TIME,
+                              date(2025, 1, 6))
+        self.assertEqual(data.total_minutes, 25.0)
+        self.assertEqual(data.per_day, [("2025-01-06", 25.0)])
+
+    def test_per_day_covers_every_day_in_window(self):
+        entries = [self.entry("2025-01-06", "09:00:00", "09:25:00")]
+        data = compute_report(entries, ReportPreset.LAST_7_DAYS,
+                              date(2025, 1, 10))
+        self.assertEqual(data.days, 7)
+        self.assertEqual(len(data.per_day), 7)
+        self.assertEqual(data.per_day[0], ("2025-01-04", 0.0))
+        self.assertEqual(data.per_day[-1], ("2025-01-10", 0.0))
+        self.assertEqual(dict(data.per_day)["2025-01-06"], 25.0)
+
+    def test_sessions_outside_window_excluded(self):
+        entries = [
+            self.entry("2025-01-01", "09:00:00", "09:25:00"),
+            self.entry("2025-01-09", "09:00:00", "09:25:00"),
+        ]
+        data = compute_report(entries, ReportPreset.LAST_7_DAYS,
+                              date(2025, 1, 10))
+        self.assertEqual(data.total_minutes, 25.0)
+
+    def test_per_hour_averaged_over_window_days(self):
+        # one 25-min session at hour 9 in a 7-day window -> 25/7 per day
+        entries = [self.entry("2025-01-09", "09:00:00", "09:25:00")]
+        data = compute_report(entries, ReportPreset.LAST_7_DAYS,
+                              date(2025, 1, 10))
+        self.assertAlmostEqual(data.per_hour_avg[9], 25.0 / 7)
+        self.assertAlmostEqual(sum(data.per_hour_avg),
+                               data.total_minutes / 7)
+
+    def test_per_hour_splits_sessions_across_hours(self):
+        entries = [self.entry("2025-01-06", "09:50:00", "10:15:00")]
+        data = compute_report(entries, ReportPreset.ALL_TIME,
+                              date(2025, 1, 6))
+        self.assertEqual(data.days, 1)
+        self.assertAlmostEqual(data.per_hour_avg[9], 10.0)
+        self.assertAlmostEqual(data.per_hour_avg[10], 15.0)
+
+    def test_per_hour_averages_across_days(self):
+        entries = [
+            self.entry("2025-01-06", "09:00:00", "09:25:00"),
+            self.entry("2025-01-07", "09:00:00", "09:25:00"),
+            self.entry("2025-01-07", "10:00:00", "10:25:00"),
+        ]
+        data = compute_report(entries, ReportPreset.ALL_TIME,
+                              date(2025, 1, 10))
+        self.assertEqual(data.days, 2)
+        self.assertAlmostEqual(data.per_hour_avg[9], 25.0)   # 50 min / 2 days
+        self.assertAlmostEqual(data.per_hour_avg[10], 12.5)  # 25 min / 2 days
+
+    def test_malformed_dates_skipped(self):
+        entries = [
+            self.entry("not-a-date", "09:00:00", "09:25:00"),
+            self.entry("2025-01-06", "09:00:00", "09:25:00"),
+        ]
+        data = compute_report(entries, ReportPreset.ALL_TIME,
+                              date(2025, 1, 6))
+        self.assertEqual(data.total_minutes, 25.0)
+
+    def test_empty_log(self):
+        data = compute_report([], ReportPreset.LAST_7_DAYS,
+                              date(2025, 1, 10))
+        self.assertEqual(data.days, 7)
+        self.assertEqual(data.total_minutes, 0.0)
+        self.assertTrue(all(v == 0.0 for v in data.per_hour_avg))
+        self.assertTrue(all(v == 0.0 for _day, v in data.per_day))
+
+    def test_unknown_preset_rejected(self):
+        with self.assertRaises(ValueError):
+            compute_report([], "fortnight", date(2025, 1, 10))
+
+
+# ---------------------------------------------------------------------------
+# Trend lines (spec §5)
+# ---------------------------------------------------------------------------
+
+class TestLinearTrend(unittest.TestCase):
+    def test_perfectly_linear_series(self):
+        slope, intercept = linear_trend([1.0, 2.0, 3.0, 4.0])
+        self.assertAlmostEqual(slope, 1.0)
+        self.assertAlmostEqual(intercept, 1.0)
+
+    def test_constant_series_has_zero_slope(self):
+        slope, intercept = linear_trend([5.0, 5.0, 5.0])
+        self.assertAlmostEqual(slope, 0.0)
+        self.assertAlmostEqual(intercept, 5.0)
+
+    def test_known_least_squares_case(self):
+        # verified by hand: slope 3, intercept -2
+        slope, intercept = linear_trend([0.0, 0.0, 0.0, 10.0])
+        self.assertAlmostEqual(slope, 3.0)
+        self.assertAlmostEqual(intercept, -2.0)
+
+    def test_increasing_vs_decreasing(self):
+        up, _ = linear_trend([1.0, 2.0, 3.0, 4.0, 5.0])
+        down, _ = linear_trend([5.0, 4.0, 3.0, 2.0, 1.0])
+        self.assertGreater(up, 0)
+        self.assertLess(down, 0)
+
+    def test_empty_and_single_point(self):
+        self.assertEqual(linear_trend([]), (0.0, 0.0))
+        self.assertEqual(linear_trend([7.0]), (0.0, 7.0))
+
+    def test_line_passes_through_mean_point(self):
+        values = [3.0, 1.0, 4.0, 1.0, 5.0, 9.0]
+        slope, intercept = linear_trend(values)
+        mean_x = (len(values) - 1) / 2
+        mean_y = sum(values) / len(values)
+        self.assertAlmostEqual(slope * mean_x + intercept, mean_y)
+
+
+class TestLinearTrendPoints(unittest.TestCase):
+    def test_endpoints_span_half_bin_beyond_data(self):
+        points = linear_trend_points([1.0, 2.0, 3.0, 4.0])  # y = x + 1
+        self.assertEqual(len(points), 2)
+        (x0, y0), (x1, y1) = points
+        self.assertEqual((x0, x1), (-0.5, 3.5))
+        self.assertAlmostEqual(y0, 0.5)   # -0.5 + 1
+        self.assertAlmostEqual(y1, 4.5)   # 3.5 + 1
+
+    def test_empty(self):
+        self.assertEqual(linear_trend_points([]), [])
+
+    def test_single_point_is_horizontal(self):
+        self.assertEqual(linear_trend_points([7.0]),
+                         [(-0.5, 7.0), (0.5, 7.0)])
+
+
+class TestGaussianSmoothCircular(unittest.TestCase):
+    def test_constant_series_stays_constant(self):
+        points = gaussian_smooth_circular([5.0] * 24, sigma=1.5)
+        for _x, y in points:
+            self.assertAlmostEqual(y, 5.0)
+
+    def test_sample_range_covers_period_plus_half_bin_each_side(self):
+        points = gaussian_smooth_circular([0.0] * 24, sigma=1.5,
+                                          samples_per_point=4)
+        self.assertEqual(len(points), 24 * 4 + 1)
+        self.assertEqual(points[0][0], -0.5)
+        self.assertEqual(points[-1][0], 23.5)
+
+    def test_curve_closes_smoothly_at_wraparound(self):
+        # x=-0.5 and x=n-0.5 are the same cyclic position, so the sampled
+        # values must match — this is what a non-circular kernel gets wrong
+        points = gaussian_smooth_circular([10.0, 0.0, 0.0, 10.0], sigma=1.0,
+                                          samples_per_point=4)
+        self.assertAlmostEqual(points[0][1], points[-1][1])
+
+    def test_wraparound_smooths_across_midnight(self):
+        # high at hour 0 and hour 23: the curve must stay high across the
+        # 23->0 boundary instead of dipping towards zero
+        values = [10.0] + [0.0] * 22 + [10.0]
+        points = gaussian_smooth_circular(values, sigma=1.5,
+                                          samples_per_point=4)
+        at_boundary = points[0][1]  # x=-0.5, between hour 23 and hour 0
+        middle = max(y for x, y in points if 10 <= x <= 14)
+        self.assertGreater(at_boundary, 2.0)
+        self.assertLess(middle, 0.5)
+
+    def test_large_sigma_approaches_circular_mean(self):
+        points = gaussian_smooth_circular([0.0, 10.0], sigma=100.0)
+        for _x, y in points:
+            self.assertAlmostEqual(y, 5.0, places=1)
+
+    def test_small_sigma_approaches_original_values(self):
+        values = [0.0, 0.0, 10.0, 0.0]
+        points = gaussian_smooth_circular(values, sigma=0.01,
+                                          samples_per_point=4)
+        # sample exactly at index 2: x = -0.5 + 10/4 = 2.0
+        self.assertEqual(points[10][0], 2.0)
+        self.assertAlmostEqual(points[10][1], 10.0, places=3)
+
+    def test_empty(self):
+        self.assertEqual(gaussian_smooth_circular([], sigma=1.5), [])
+
+    def test_non_positive_sigma_rejected(self):
+        for bad in (0, -1.5):
+            with self.assertRaises(ValueError):
+                gaussian_smooth_circular([1.0], sigma=bad)
 
 
 # ---------------------------------------------------------------------------

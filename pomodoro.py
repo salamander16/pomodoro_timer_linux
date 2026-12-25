@@ -2,14 +2,15 @@
 """Pomodoro Timer — Linux desktop widget (Python 3, GTK 4 via PyGObject).
 
 Implements the three-period Pomodoro cycle (Focus / Short Break / Long Break)
-as a compact frameless widget with a settings panel, daily report and a JSON
-session log (see spec.md).
+as a compact frameless widget with a settings panel, a report window with
+bar charts and a JSON session log (see spec.md).
 
 Architecture
 ------------
 All behaviour lives in the *logic core* below (Period, Settings, SessionLog,
-PomodoroEngine, play_notification_sound, format_report). It is pure stdlib
-and uses injectable clocks, so it is fully unit-testable headlessly
+PomodoroEngine, play_notification_sound, format_report, compute_report and
+the trend helpers linear_trend / gaussian_smooth_circular). It is pure
+stdlib and uses injectable clocks, so it is fully unit-testable headlessly
 (see test_pomodoro.py).
 
 The GTK 4 GUI at the bottom of this file is a *thin view*: its methods only
@@ -34,9 +35,9 @@ import shutil
 import subprocess
 import time
 from dataclasses import asdict, dataclass, fields
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 
 # ---------------------------------------------------------------------------
@@ -497,6 +498,239 @@ class PomodoroEngine:
 
 
 # ---------------------------------------------------------------------------
+# Report statistics (spec §5) — pure stdlib, no GUI toolkit in this section
+# ---------------------------------------------------------------------------
+
+class ReportPreset:
+    """Time windows the report view can review (spec §5)."""
+
+    TODAY = "today"
+    LAST_7_DAYS = "last_7_days"
+    LAST_30_DAYS = "last_30_days"
+    ALL_TIME = "all_time"
+
+    ALL = (TODAY, LAST_7_DAYS, LAST_30_DAYS, ALL_TIME)
+
+    DISPLAY_NAMES = {
+        TODAY: "Today",
+        LAST_7_DAYS: "Last 7 days",
+        LAST_30_DAYS: "Last 30 days",
+        ALL_TIME: "All time",
+    }
+
+    @classmethod
+    def display_name(cls, preset: str) -> str:
+        return cls.DISPLAY_NAMES[preset]
+
+    @classmethod
+    def check(cls, preset: str) -> None:
+        if preset not in cls.ALL:
+            raise ValueError(f"unknown report preset: {preset!r}")
+
+
+def _parse_date(text: str) -> Optional[date]:
+    """'YYYY-MM-DD' -> date; None when unparseable."""
+    try:
+        return date.fromisoformat(str(text))
+    except ValueError:
+        return None
+
+
+def _parse_time(text: str) -> Optional[int]:
+    """'HH:MM:SS' -> seconds since midnight; None when unparseable."""
+    try:
+        parts = str(text).split(":")
+        if len(parts) != 3:
+            return None
+        hours, minutes, seconds = (int(part) for part in parts)
+    except ValueError:
+        return None
+    if not (0 <= hours <= 23 and 0 <= minutes <= 59 and 0 <= seconds <= 59):
+        return None
+    return hours * 3600 + minutes * 60 + seconds
+
+
+def split_entry_minutes_by_hour(entry: SessionEntry) -> Dict[int, float]:
+    """Distribute an entry's `minutes` over hour-of-day buckets (0–23).
+
+    The distribution is proportional to how much of the entry's [start, end]
+    wall-clock interval overlaps each hour bucket, so the buckets always sum
+    to `minutes` (the focused time — wall time between start and end can be
+    longer when a session was paused). A session crossing midnight wraps
+    past hour 23 into hour 0. Degenerate or unparseable entries attribute
+    everything to the start hour, or nothing when the start is unparseable.
+    """
+    start = _parse_time(entry.start)
+    if start is None:
+        return {}
+    end = _parse_time(entry.end)
+    if end is None or end == start:
+        return {start // 3600: float(entry.minutes)}
+    if end < start:
+        end += 24 * 3600  # crossed midnight
+    total = end - start
+    result: Dict[int, float] = {}
+    first_bucket = start // 3600
+    last_bucket = (end - 1) // 3600  # an exact end boundary adds nothing
+    for bucket in range(first_bucket, last_bucket + 1):
+        overlap = min(end, (bucket + 1) * 3600) - max(start, bucket * 3600)
+        if overlap > 0:
+            hour = bucket % 24
+            result[hour] = (result.get(hour, 0.0)
+                            + entry.minutes * overlap / total)
+    return result
+
+
+def preset_date_range(
+    preset: str, today: date, dates: List[date]
+) -> Tuple[date, date]:
+    """Inclusive (start, end) dates of a report preset.
+
+    ALL_TIME spans the earliest to the latest logged day (today when there
+    is nothing logged yet); the fixed presets end at `today`.
+    """
+    ReportPreset.check(preset)
+    if preset == ReportPreset.TODAY:
+        return today, today
+    if preset == ReportPreset.LAST_7_DAYS:
+        return today - timedelta(days=6), today
+    if preset == ReportPreset.LAST_30_DAYS:
+        return today - timedelta(days=29), today
+    if dates:
+        return min(dates), max(dates)
+    return today, today
+
+
+@dataclass(frozen=True)
+class ReportData:
+    """All numbers the report view renders (spec §5), focus sessions only."""
+
+    preset: str
+    start_date: str                 # YYYY-MM-DD, inclusive
+    end_date: str                   # YYYY-MM-DD, inclusive
+    days: int                       # number of days in the window
+    per_hour_avg: List[float]       # 24 values: avg focus min/day per hour
+    per_day: List[Tuple[str, float]]  # (YYYY-MM-DD, focus min) per window day
+    total_minutes: float
+
+
+def compute_report(
+    entries: List[SessionEntry], preset: str, today: date
+) -> ReportData:
+    """Focus-only report statistics for a time window (spec §5).
+
+    Breaks are ignored (spec §2.5). Per-hour values distribute each
+    session's minutes over the hour buckets its start/end times overlap
+    (see split_entry_minutes_by_hour) and average per day over the whole
+    window — days without sessions count as zero. Per-day values sum the
+    `minutes` field per calendar day; every day in the window appears,
+    with 0.0 when nothing was logged. Entries with unparseable dates are
+    skipped.
+    """
+    ReportPreset.check(preset)
+    dated: List[Tuple[date, SessionEntry]] = []
+    for entry in entries:
+        if entry.period != Period.FOCUS:
+            continue
+        day = _parse_date(entry.date)
+        if day is not None:
+            dated.append((day, entry))
+    start, end = preset_date_range(preset, today, [day for day, _ in dated])
+    days = (end - start).days + 1
+
+    totals_by_day: Dict[date, float] = {}
+    hour_totals = [0.0] * 24
+    for day, entry in dated:
+        if not start <= day <= end:
+            continue
+        totals_by_day[day] = totals_by_day.get(day, 0.0) + entry.minutes
+        for hour, minutes in split_entry_minutes_by_hour(entry).items():
+            hour_totals[hour] += minutes
+
+    per_day = []
+    for offset in range(days):
+        day = start + timedelta(days=offset)
+        per_day.append((day.isoformat(), totals_by_day.get(day, 0.0)))
+    return ReportData(
+        preset=preset,
+        start_date=start.isoformat(),
+        end_date=end.isoformat(),
+        days=days,
+        per_hour_avg=[total / days for total in hour_totals],
+        per_day=per_day,
+        total_minutes=sum(totals_by_day.values()),
+    )
+
+
+def linear_trend(values: List[float]) -> Tuple[float, float]:
+    """Least-squares linear trend (slope, intercept) over indices 0..n-1.
+
+    Used for the per-day report chart (spec §5): a straight trend line
+    shows the direction of focus time across the window. Degenerate inputs
+    (fewer than two points) yield a horizontal line at the only/mean value.
+    """
+    n = len(values)
+    if n == 0:
+        return 0.0, 0.0
+    if n == 1:
+        return 0.0, float(values[0])
+    sum_x = n * (n - 1) / 2.0
+    sum_y = float(sum(values))
+    sum_xy = float(sum(i * v for i, v in enumerate(values)))
+    sum_xx = n * (n - 1) * (2 * n - 1) / 6.0
+    denom = n * sum_xx - sum_x * sum_x
+    if denom == 0:
+        return 0.0, sum_y / n
+    slope = (n * sum_xy - sum_x * sum_y) / denom
+    intercept = (sum_y - slope * sum_x) / n
+    return slope, intercept
+
+
+def linear_trend_points(values: List[float]) -> List[Tuple[float, float]]:
+    """Endpoints of the trend line in index space, spanning half a bin
+    beyond the first/last index so the drawn line covers the full chart
+    width (bar centers sit at integer indices)."""
+    n = len(values)
+    if n == 0:
+        return []
+    slope, intercept = linear_trend(values)
+    return [(-0.5, intercept - 0.5 * slope),
+            (n - 0.5, intercept + (n - 0.5) * slope)]
+
+
+def gaussian_smooth_circular(
+    values: List[float], sigma: float, samples_per_point: int = 4
+) -> List[Tuple[float, float]]:
+    """Smooth a cyclic series (hours of day) with a Gaussian kernel.
+
+    The kernel distance wraps around the ends (hour 23 is adjacent to
+    hour 0), which a straight trend line cannot express. Returns (x, y)
+    samples in index space from -0.5 to n - 0.5 — half a bin beyond each
+    end — so the drawn curve spans the full chart width and closes
+    smoothly at the wraparound point. `sigma` is the kernel width in
+    index units (hours for the per-hour chart).
+    """
+    if sigma <= 0:
+        raise ValueError(f"sigma must be positive, got {sigma!r}")
+    n = len(values)
+    if n == 0:
+        return []
+    points = []
+    for s in range(n * samples_per_point + 1):
+        x = -0.5 + s / samples_per_point
+        weighted = 0.0
+        weight_sum = 0.0
+        for i, value in enumerate(values):
+            distance = abs(x - i)
+            distance = min(distance, n - distance)  # wraparound
+            weight = math.exp(-0.5 * (distance / sigma) ** 2)
+            weighted += weight * value
+            weight_sum += weight
+        points.append((x, weighted / weight_sum if weight_sum else 0.0))
+    return points
+
+
+# ---------------------------------------------------------------------------
 # GUI — thin view only: builds widgets, renders engine state, forwards events.
 # No implementation logic in this section.
 # ---------------------------------------------------------------------------
@@ -575,6 +809,21 @@ scale slider { background-color: #9a9ab0; border-radius: 4px; }
 textview, textview text {
   background-color: #262636; color: #e6e6e6;
   border: none; border-radius: 6px;
+}
+.chart-title { font-weight: bold; font-size: 9pt; }
+/* Report-window dropdown + its popover (best effort: internal CSS nodes
+   vary between GTK versions; gtk-application-prefer-dark-theme covers
+   whatever these rules miss). */
+dropdown {
+  background-color: #262636; color: #e6e6e6;
+  border: 1px solid #45475a; border-radius: 4px;
+}
+dropdown button {
+  background-color: #262636; color: #e6e6e6;
+  border: none; box-shadow: none;
+}
+popover, popover contents, popover listview, popover row {
+  background-color: #262636; color: #e6e6e6;
 }
 """
 
@@ -659,6 +908,122 @@ if GTK_AVAILABLE:
                    min(round(120 * COUNTDOWN_SCALE), int(fit)))
 
 
+    # Bar-chart colours (report window, spec §5).
+    CHART_MUTED = (0.604, 0.604, 0.690)   # #9a9ab0 labels
+    CHART_GRID = (0.20, 0.20, 0.29)       # subtle grid lines
+    CHART_BAR = (0.302, 0.639, 1.0)       # focus blue #4da3ff
+    CHART_TREND = (0.94, 0.71, 0.30)      # amber trend line
+
+    def _nice_axis(max_value: float) -> Tuple[float, float]:
+        """(axis max, tick step) with ~4-5 ticks, using 1/2/5 × 10^n steps."""
+        if max_value <= 0:
+            return 1.0, 0.25
+        raw_step = max_value / 4.0
+        magnitude = 10 ** math.floor(math.log10(raw_step))
+        step = magnitude
+        for mult in (1, 2, 5, 10):
+            step = mult * magnitude
+            if step >= raw_step:
+                break
+        return math.ceil(max_value / step) * step, step
+
+    def _draw_bar_chart(cr, width: int, height: int, values: List[float],
+                        labels: List[str], label_stride: int,
+                        empty_message: str,
+                        trend: Optional[List[Tuple[float, float]]] = None
+                        ) -> None:
+        """Draw one report bar chart (spec §5): y grid lines with value
+        ticks, one bar per value, x labels thinned by label_stride, and an
+        optional trend line through (x, y) index-space points (x maps onto
+        bar centers). When all values are zero the empty message is shown
+        centered instead."""
+        left, right, top, bottom = 40, 6, 6, 22
+        plot_w = width - left - right
+        plot_h = height - top - bottom
+        if plot_w <= 10 or plot_h <= 10:
+            return
+        cr.select_font_face("sans-serif", cairo.FONT_SLANT_NORMAL,
+                            cairo.FONT_WEIGHT_NORMAL)
+        if not values or max(values) <= 0:
+            cr.set_font_size(11)
+            cr.set_source_rgb(*CHART_MUTED)
+            xb, yb, tw, th, _xa, _ya = cr.text_extents(empty_message)
+            cr.move_to((width - tw) / 2 - xb, (height - th) / 2 - yb)
+            cr.show_text(empty_message)
+            return
+        scale_max = max(values)
+        if trend:
+            # A linear trend can predict beyond the largest bar at the
+            # edges; scale the axis so the line stays visible.
+            scale_max = max(scale_max, max(y for _x, y in trend))
+        axis_max, step = _nice_axis(scale_max)
+        # Grid lines + y-axis value labels (the value=0 line is the x axis).
+        cr.set_font_size(9)
+        cr.set_line_width(1.0)
+        value = 0.0
+        while value <= axis_max + 1e-9:
+            y = top + plot_h - (value / axis_max) * plot_h
+            cr.set_source_rgb(*CHART_GRID)
+            cr.move_to(left, y)
+            cr.line_to(left + plot_w, y)
+            cr.stroke()
+            cr.set_source_rgb(*CHART_MUTED)
+            xb, yb, tw, th, _xa, _ya = cr.text_extents(f"{value:g}")
+            cr.move_to(left - 4 - tw - xb, y - th / 2 - yb)
+            cr.show_text(f"{value:g}")
+            value += step
+        # Bars (all rectangles in one path, filled once).
+        count = len(values)
+        slot = plot_w / count
+        bar_w = max(1.0, slot * 0.8)
+        cr.set_source_rgb(*CHART_BAR)
+        for index, value in enumerate(values):
+            if value <= 0:
+                continue
+            bar_h = (value / axis_max) * plot_h
+            x = left + index * slot + (slot - bar_w) / 2
+            cr.rectangle(x, top + plot_h - bar_h, bar_w, bar_h)
+        cr.fill()
+        # Trend line overlay: polyline through the index-space points,
+        # clipped to the plot area (a linear trend can dip below zero or
+        # above the axis max at the edges).
+        if trend:
+            cr.save()
+            cr.rectangle(left, top, plot_w, plot_h)
+            cr.clip()
+            cr.set_source_rgb(*CHART_TREND)
+            cr.set_line_width(2.0)
+            for index, (x, y) in enumerate(trend):
+                px = left + (x + 0.5) * slot
+                py = top + plot_h - (y / axis_max) * plot_h
+                if index == 0:
+                    cr.move_to(px, py)
+                else:
+                    cr.line_to(px, py)
+            cr.stroke()
+            cr.restore()
+        # X labels, thinned out so they never overlap.
+        cr.set_source_rgb(*CHART_MUTED)
+        cr.set_font_size(9)
+        for index in range(0, count, label_stride):
+            xb, yb, tw, th, _xa, _ya = cr.text_extents(labels[index])
+            center = left + index * slot + slot / 2
+            cr.move_to(center - tw / 2 - xb, top + plot_h + 14)
+            cr.show_text(labels[index])
+        if trend:
+            # Legend: short line sample + "trend" at the top-right corner.
+            cr.set_source_rgb(*CHART_TREND)
+            cr.set_line_width(2.0)
+            lx = left + plot_w - 52
+            ly = top + 10
+            cr.move_to(lx, ly)
+            cr.line_to(lx + 14, ly)
+            cr.stroke()
+            cr.set_font_size(9)
+            cr.move_to(lx + 18, ly + 3)
+            cr.show_text("trend")
+
+
     class PomodoroWindow(Gtk.ApplicationWindow):
         """Thin GTK view of a PomodoroEngine.
 
@@ -666,7 +1031,8 @@ if GTK_AVAILABLE:
         toggle, close "x"), countdown whose font scales with the window,
         message line, bottom row (Start/Pause, Settings, resize grip).
         Dragging anywhere moves the window (GtkWindowHandle). The opacity
-        slider and daily report live inside the settings panel.
+        slider and the Report button live inside the settings panel; the
+        button opens the report window with bar charts (spec §5).
         """
 
         POLL_MS = 200       # countdown refresh interval
@@ -693,6 +1059,7 @@ if GTK_AVAILABLE:
             self._last_font_pt = self.BASE_FONT_PT
             self._last_allocated = (0, 0)  # last size seen by the tick poll
             self._settings_window = None  # open settings dialog, if any
+            self._report_window = None    # open report window, if any
             self._dots_n = 0              # session dots currently built
             self._dot_labels = []
             self.add_css_class("main")    # target of the scalable font rule
@@ -975,7 +1342,7 @@ if GTK_AVAILABLE:
                 GLib.source_remove(self._message_id)
                 self._message_id = 0
 
-        # -- settings panel: values + opacity slider + daily report ---------
+        # -- settings panel: values + opacity slider + report button --------
 
         def _spin_row(self, box, label_text, value, lower, upper):
             row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
@@ -1049,23 +1416,12 @@ if GTK_AVAILABLE:
             opacity_row.append(opacity_scale)
             body.append(opacity_row)
 
-            # Daily report (spec §2.5; lives here, not on the main window)
-            report_label = Gtk.Label(label="Daily report")
-            report_label.set_halign(Gtk.Align.START)
-            body.append(report_label)
-            scrolled = Gtk.ScrolledWindow()
-            scrolled.set_size_request(-1, 150)
-            scrolled.set_policy(Gtk.PolicyType.AUTOMATIC,
-                                Gtk.PolicyType.AUTOMATIC)
-            view = Gtk.TextView()
-            view.set_editable(False)
-            view.set_cursor_visible(False)
-            view.set_monospace(True)
-            view.add_css_class("report")
-            view.get_buffer().set_text(
-                format_report(self.engine.log.focus_sessions_by_day()))
-            scrolled.set_child(view)
-            body.append(scrolled)
+            # Report (spec §5): a button inside settings opens the report
+            # window with the time-window dropdown and the bar charts.
+            report_button = self._flat_button(
+                "Report…", lambda _b: self._open_report(win))
+            report_button.set_halign(Gtk.Align.START)
+            body.append(report_button)
 
             error = Gtk.Label()
             error.add_css_class("error")
@@ -1103,6 +1459,11 @@ if GTK_AVAILABLE:
                 # emits ::destroy only at finalization, so clear the
                 # reference here instead of relying on that signal.
                 self._settings_window = None
+                # The report window is modal on top of this dialog; close
+                # it along with the settings panel.
+                if self._report_window is not None:
+                    self._report_window.close()
+                    self._report_window = None
                 return False  # allow the close
 
             win.connect("close-request", on_close_request)
@@ -1118,6 +1479,168 @@ if GTK_AVAILABLE:
             win.set_child(body)
             win.present()
 
+        def _open_report(self, settings_win: "Gtk.Window") -> None:
+            """Open the report window (spec §5) from the settings panel."""
+            if self._report_window is not None:
+                self._report_window.present()
+                return
+
+            def on_close() -> None:
+                self._report_window = None
+
+            report = ReportWindow(self.get_application(), settings_win,
+                                  self.engine, on_close)
+            self._report_window = report
+            # The report window always stays fully opaque, regardless of
+            # the opacity slider setting (user preference).
+            report.present()
+
+
+    class ReportWindow(Gtk.Window):
+        """Report view (spec §5): a time-window preset dropdown and two
+        cairo-drawn bar charts — average focus minutes per hour of day and
+        focus minutes per day. Focus sessions only (spec §2.5); all numbers
+        come from compute_report() in the logic core."""
+
+        CHART_HEIGHT = 180
+        DAY_BAR_MIN_W = 10  # px per day before the day chart scrolls
+        HOUR_TREND_SIGMA = 1.5  # gaussian kernel width (hours), chart 1
+
+        def __init__(self, app: "Gtk.Application", parent: "Gtk.Window",
+                     engine: PomodoroEngine, on_close) -> None:
+            super().__init__(title="Report")
+            self.set_application(app)
+            self.set_transient_for(parent)
+            self.set_modal(True)
+            self.set_default_size(560, 560)
+            self._engine = engine
+            self._on_close = on_close
+            self._preset = ReportPreset.LAST_7_DAYS
+            self._data: Optional[ReportData] = None
+            self._hour_trend: Optional[List[Tuple[float, float]]] = None
+            self._day_trend: Optional[List[Tuple[float, float]]] = None
+
+            body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            for side in ("top", "bottom", "start", "end"):
+                getattr(body, f"set_margin_{side}")(12)
+
+            # Time-window preset dropdown (spec §5).
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            window_label = Gtk.Label(label="Time window")
+            window_label.set_halign(Gtk.Align.START)
+            self._dropdown = Gtk.DropDown.new(
+                Gtk.StringList.new([ReportPreset.display_name(p)
+                                    for p in ReportPreset.ALL]),
+                None,
+            )
+            self._dropdown.set_selected(
+                ReportPreset.ALL.index(self._preset))
+            self._dropdown.connect("notify::selected",
+                                   self._on_preset_changed)
+            row.append(window_label)
+            row.append(self._dropdown)
+            body.append(row)
+
+            # Chart 1: average focus minutes per hour of day (24 bars).
+            body.append(self._chart_title(
+                "Average focus time per hour of day (min/day)"))
+            self._hour_area = Gtk.DrawingArea()
+            self._hour_area.set_size_request(400, self.CHART_HEIGHT)
+            self._hour_area.set_hexpand(True)
+            self._hour_area.set_vexpand(True)
+            self._hour_area.set_draw_func(self._draw_hour_chart)
+            body.append(self._hour_area)
+
+            # Chart 2: focus minutes per day; scrolls horizontally when a
+            # long window would make the bars too thin to read.
+            body.append(self._chart_title("Focus time per day (min)"))
+            scrolled = Gtk.ScrolledWindow()
+            scrolled.set_policy(Gtk.PolicyType.AUTOMATIC,
+                                Gtk.PolicyType.NEVER)
+            scrolled.set_vexpand(True)
+            self._day_area = Gtk.DrawingArea()
+            self._day_area.set_size_request(400, self.CHART_HEIGHT)
+            self._day_area.set_hexpand(True)
+            self._day_area.set_vexpand(True)
+            self._day_area.set_draw_func(self._draw_day_chart)
+            scrolled.set_child(self._day_area)
+            body.append(scrolled)
+
+            self._summary = Gtk.Label()
+            self._summary.add_css_class("message")
+            self._summary.set_halign(Gtk.Align.START)
+            body.append(self._summary)
+
+            self.set_child(body)
+            self.connect("close-request", self._on_close_request)
+            self._reload()
+
+        def _chart_title(self, text: str) -> "Gtk.Label":
+            label = Gtk.Label(label=text)
+            label.add_css_class("chart-title")
+            label.set_halign(Gtk.Align.START)
+            return label
+
+        def _on_preset_changed(self, dropdown, _pspec) -> None:
+            index = dropdown.get_selected()
+            if index >= len(ReportPreset.ALL):
+                return  # GTK_INVALID_LIST_POSITION: nothing selected
+            self._preset = ReportPreset.ALL[index]
+            self._reload()
+
+        def _on_close_request(self, _win) -> bool:
+            self._on_close()
+            return False  # default handler destroys the window
+
+        def _reload(self) -> None:
+            self._data = compute_report(self._engine.log.load(),
+                                        self._preset,
+                                        datetime.now().date())
+            data = self._data
+            # Trend overlays: circular gaussian smoothing for the cyclic
+            # hour chart, least-squares linear regression for the days.
+            self._hour_trend = gaussian_smooth_circular(
+                data.per_hour_avg, self.HOUR_TREND_SIGMA)
+            self._day_trend = linear_trend_points(
+                [value for _day, value in data.per_day])
+            count = len(data.per_day)
+            self._day_area.set_size_request(
+                max(400, count * self.DAY_BAR_MIN_W + 50), self.CHART_HEIGHT)
+            plural = "day" if data.days == 1 else "days"
+            self._summary.set_text(
+                f"{data.start_date} → {data.end_date} · "
+                f"{data.days} {plural} · "
+                f"total {data.total_minutes:.0f} min")
+            self._hour_area.queue_draw()
+            self._day_area.queue_draw()
+
+        def _draw_hour_chart(self, _area, cr, width: int, height: int) -> None:
+            if self._data is None:
+                return
+            _draw_bar_chart(
+                cr, width, height,
+                values=self._data.per_hour_avg,
+                labels=[f"{hour:02d}" for hour in range(24)],
+                label_stride=3,
+                empty_message="No focus sessions in this window",
+                trend=self._hour_trend,
+            )
+
+        def _draw_day_chart(self, _area, cr, width: int, height: int) -> None:
+            if self._data is None:
+                return
+            values = [value for _day, value in self._data.per_day]
+            labels = [day[5:] for day, _value in self._data.per_day]  # MM-DD
+            stride = max(1, math.ceil(len(values) / 8))
+            _draw_bar_chart(
+                cr, width, height,
+                values=values,
+                labels=labels,
+                label_stride=stride,
+                empty_message="No focus sessions in this window",
+                trend=self._day_trend,
+            )
+
 
     class PomodoroApp(Gtk.Application):
         """Application shell; owns the single PomodoroWindow."""
@@ -1125,6 +1648,15 @@ if GTK_AVAILABLE:
         def __init__(self, engine: PomodoroEngine) -> None:
             super().__init__(
                 application_id="io.github.salamander16.PomodoroTimer")
+            try:
+                # Built-in widgets the CSS does not cover (dropdown
+                # popovers, scrollbars) follow the dark theme.
+                gtk_settings = Gtk.Settings.get_default()
+                if gtk_settings is not None:
+                    gtk_settings.set_property(
+                        "gtk-application-prefer-dark-theme", True)
+            except Exception:
+                pass  # property unavailable on this GTK version
             self.engine = engine
             self.window: Optional[PomodoroWindow] = None
             self.connect("activate", self._on_activate)

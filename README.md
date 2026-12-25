@@ -20,9 +20,10 @@ on Wayland. The window starts at 250×160.
 python3 -m unittest test_pomodoro -v   # or: pytest test_pomodoro.py
 ```
 
-74 tests cover the entire logic core (settings, session log, report, timer
-engine, sound chain). The GTK GUI is intentionally excluded from the suite;
-it is a thin view with no implementation code.
+116 tests cover the entire logic core (settings, session log, report
+formatting, report statistics, timer engine, sound chain). The GTK GUI is
+intentionally excluded from the suite; it is a thin view with no
+implementation code.
 
 ## The window
 
@@ -62,10 +63,39 @@ it is a thin view with no implementation code.
   break, auto-start breaks (default on) and auto-start focus periods
   (default off), the opacity slider (20–100 %; live-previews on both the
   main window and the settings dialog, OK keeps it, Cancel/Esc reverts)
-  and the daily report (per day the focus session count and each
-  session's start/end time; breaks are stored but not shown).
+  and the **Report…** button.
   **All settings — including opacity — are saved automatically** when you
   click OK and restored on the next start.
+
+## Report window (spec §5)
+
+The **Report…** button inside the settings panel opens a separate window
+with a time-window dropdown (**Today / Last 7 days / Last 30 days / All
+time**) and two cairo-drawn bar charts, focus sessions only (breaks are
+stored but not charted):
+
+- **Average focus time per hour of day** — 24 bars (hours 00–23). Each
+  session's minutes are distributed over the hour buckets its start/end
+  times overlap (a 09:50–10:15 session gives 10 min to hour 9 and 15 min
+  to hour 10), then averaged per day over the whole window; days without
+  sessions count as zero. "All time" spans the earliest to the latest
+  logged day.
+- **Focus time per day** — one bar per day in the window (scrolls
+  horizontally for long ranges).
+
+Both charts overlay an amber **trend line**:
+
+- per-day chart: **linear regression** (least squares) — the direction of
+  your focus time across the window;
+- per-hour chart: **circular Gaussian kernel smoothing** — hours wrap at
+  midnight (23:00 is adjacent to 00:00), so a straight line would be
+  meaningless there; the curve shows the smoothed shape of a typical day.
+  (Splines were considered but they interpolate rather than trend and
+  need matrix solvers; stdlib-only Gaussian smoothing gives the same
+  smooth curve.)
+
+A summary line under the charts shows the window's date range, day count
+and total focus minutes.
 
 ## Data
 
@@ -82,10 +112,12 @@ missing or corrupt files fall back to the defaults.
 `pomodoro.py` has two sections (see its module docstring):
 
 1. **Logic core** — `Period`, `Settings`, `SessionEntry`, `SessionLog`,
-   `PomodoroEngine`, `play_notification_sound`, `format_report`. Pure
-   stdlib, no GUI toolkit; clocks and notifier are injectable, so
-   everything is deterministically unit-tested.
-2. **GUI** — `PomodoroApp` / `PomodoroWindow` / `CountdownLabel`, a thin
+   `PomodoroEngine`, `play_notification_sound`, `format_report`,
+   `compute_report` / `split_entry_minutes_by_hour` / `preset_date_range`
+   (report statistics). Pure stdlib, no GUI toolkit; clocks and notifier
+   are injectable, so everything is deterministically unit-tested.
+2. **GUI** — `PomodoroApp` / `PomodoroWindow` / `ReportWindow`, a thin
    GTK 4 view that only builds widgets, renders engine state and forwards
    events to the engine. Polling uses `GLib.timeout_add`; styling uses a
-   GTK CSS provider.
+   GTK CSS provider; the countdown and the report bar charts are
+   cairo-drawn `GtkDrawingArea`s.
