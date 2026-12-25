@@ -1,20 +1,28 @@
 #!/usr/bin/env python3
-"""Pomodoro Timer — Linux desktop widget (Python 3.8+, stdlib + Tkinter only).
+"""Pomodoro Timer — Linux desktop widget (Python 3, GTK 4 via PyGObject).
 
 Implements the three-period Pomodoro cycle (Focus / Short Break / Long Break)
-as a compact always-on-top widget with a settings panel, daily report and a
-JSON session log (see spec.md).
+as a compact frameless widget with a settings panel, daily report and a JSON
+session log (see spec.md).
 
 Architecture
 ------------
 All behaviour lives in the *logic core* below (Period, Settings, SessionLog,
-PomodoroEngine, play_notification_sound, format_report). It has no Tkinter
-dependency and uses injectable clocks, so it is fully unit-testable headlessly
+PomodoroEngine, play_notification_sound, format_report). It is pure stdlib
+and uses injectable clocks, so it is fully unit-testable headlessly
 (see test_pomodoro.py).
 
-The Tkinter GUI at the bottom of this file is a *thin view*: its methods only
+The GTK 4 GUI at the bottom of this file is a *thin view*: its methods only
 build widgets, render engine state and forward user events to the engine.
 No implementation logic lives there.
+
+Window notes (GNOME/Wayland)
+----------------------------
+- Frameless (set_decorated(False)): drag anywhere on the window to move it
+  (GtkWindowHandle), the small "x" button quits, the corner grip resizes.
+- Always-on-top is NOT implemented: GTK4 removed set_keep_above() and
+  Wayland's xdg-toplevel protocol has no always-on-top on GNOME/Mutter.
+  This deviates from spec §2.6 with the user's explicit approval.
 """
 
 from __future__ import annotations
@@ -32,7 +40,7 @@ from typing import Callable, Dict, List, Optional
 
 
 # ---------------------------------------------------------------------------
-# Logic core — no Tkinter in this section
+# Logic core — pure stdlib, no GUI toolkit in this section
 # ---------------------------------------------------------------------------
 
 class Period:
@@ -241,7 +249,7 @@ def format_display(remaining_seconds: float, hide: bool) -> str:
 
 
 # Sound fallback chain (spec §2.4): canberra-gtk-play, then paplay, then aplay,
-# then the Tk bell. Each candidate: (argv, file that must exist or None).
+# then the desktop bell. Each candidate: (argv, file that must exist or None).
 SOUND_CANDIDATES = [
     (["canberra-gtk-play", "-i", "bell"], None),
     (["paplay", "/usr/share/sounds/freedesktop/stereo/bell.oga"],
@@ -290,7 +298,7 @@ class Transition:
 
 
 class PomodoroEngine:
-    """All timer behaviour (spec §2.1, §2.2, §2.4). No Tkinter here.
+    """All timer behaviour (spec §2.1, §2.2, §2.4). No GUI toolkit here.
 
     Clocks and the sound notifier are injectable so tests are deterministic:
       mono     - monotonic clock, used for the countdown
@@ -434,226 +442,579 @@ class PomodoroEngine:
 # ---------------------------------------------------------------------------
 
 try:
-    import tkinter as tk
-except ImportError:  # headless systems without python3-tk
-    tk = None  # type: ignore[assignment]
+    import cairo
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    from gi.repository import Gdk, GLib, Gtk
+    GTK_AVAILABLE = True
+except (ImportError, ValueError):  # no pycairo/PyGObject or no GTK4 typelib
+    cairo = Gdk = GLib = Gtk = None  # type: ignore[assignment]
+    GTK_AVAILABLE = False
 
-BG = "#1e1e2e"       # dark theme background
-FG = "#e6e6e6"       # primary text
-BUTTON_BG = "#313244"
-ERROR_FG = "#ff6b6b"
+CSS_TEMPLATE = """
+window { background-color: #1e1e2e; color: #e6e6e6; }
+window.main { font-size: __FONT_PT__pt; }
+label { color: #e6e6e6; }
+button { background-image: none; }
+.flat {
+  background-color: #313244; color: #e6e6e6;
+  border: none; box-shadow: none;
+  min-width: 0; min-height: 0;
+  border-radius: __RADIUS__pt;
+  padding: __BTN_PAD_V__pt __BTN_PAD_H__pt;
+  font-size: __BTN_PT__pt;
+}
+.flat:hover { background-color: #45475a; }
+.flat:active { background-color: #3a3a50; }
+.close {
+  padding: __CLOSE_PAD_V__pt __CLOSE_PAD_H__pt;
+  font-size: __CLOSE_PT__pt;
+}
+.dot { font-size: __DOT_PT__pt; }
+.status { font-size: __STATUS_PT__pt; font-weight: bold; }
+.message { color: #9a9ab0; font-size: __MSG_PT__pt; }
+.grip { color: #55556e; font-size: __GRIP_PT__pt; }
+.session-dot { color: #55556e; font-size: __SDOT_PT__pt; }
+.session-dot.filled { color: #4da3ff; }
+.period-focus { color: #4da3ff; }
+.period-short_break { color: #4cd97b; }
+.period-long_break { color: #c792ea; }
+.error { color: #ff6b6b; }
+spinbutton, spinbutton text {
+  background-color: #262636; color: #e6e6e6;
+  border: none; border-radius: 4px;
+}
+checkbutton check {
+  background-color: #262636; border: 1px solid #45475a; border-radius: 4px;
+}
+checkbutton check:checked { background-color: #4da3ff; }
+scale trough { background-color: #313244; border-radius: 4px; }
+scale slider { background-color: #9a9ab0; border-radius: 4px; }
+textview, textview text {
+  background-color: #262636; color: #e6e6e6;
+  border: none; border-radius: 6px;
+}
+"""
 
 
-if tk is not None:
+if GTK_AVAILABLE:
 
-    class PomodoroApp:
-        """Thin Tkinter view of a PomodoroEngine (spec §4 layout)."""
+    _css_provider = None
+
+    def _css_sizes(font_pt: float) -> dict:
+        """All widget sizes derive from one base font size (pt); the ratios
+        keep the design proportional at every scale. Buttons are deliberately
+        compact; the countdown sizes itself separately (see CountdownLabel)."""
+        f = font_pt
+        return {
+            "__FONT_PT__": f"{f:g}",
+            "__BTN_PT__": f"{0.80 * f:.1f}",
+            "__BTN_PAD_V__": f"{0.25 * f:.1f}",
+            "__BTN_PAD_H__": f"{0.55 * f:.1f}",
+            "__RADIUS__": f"{0.45 * f:.1f}",
+            "__CLOSE_PT__": f"{0.80 * f:.1f}",
+            "__CLOSE_PAD_V__": f"{0.08 * f:.1f}",
+            "__CLOSE_PAD_H__": f"{0.40 * f:.1f}",
+            "__DOT_PT__": f"{0.95 * f:.1f}",
+            "__STATUS_PT__": f"{1.05 * f:.1f}",
+            "__MSG_PT__": f"{0.80 * f:.1f}",
+            "__GRIP_PT__": f"{0.75 * f:.1f}",
+            "__SDOT_PT__": f"{0.85 * f:.1f}",
+        }
+
+    def _install_css(font_pt: float = 10.0) -> None:
+        """(Re)load the stylesheet into a single shared provider.
+
+        font_pt is the main window's base font size; every other size is
+        derived from it, so reloading with a new value scales the whole UI
+        (buttons and labels included), not just the countdown. All values
+        are explicit pt rules — em units and font inheritance proved
+        unreliable in this GTK build.
+        """
+        global _css_provider
+        css = CSS_TEMPLATE
+        for key, value in _css_sizes(font_pt).items():
+            css = css.replace(key, value)
+        if _css_provider is None:
+            _css_provider = Gtk.CssProvider()
+            Gtk.StyleContext.add_provider_for_display(
+                Gdk.Display.get_default(), _css_provider,
+                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+            )
+        if hasattr(_css_provider, "load_from_string"):
+            _css_provider.load_from_string(css)
+        else:
+            _css_provider.load_from_data(css.encode("utf-8"))
+
+
+    def _countdown_font_px(width: int, height: int) -> int:
+        """Countdown font size in pixels for a cell of width x height.
+
+        Fits with a safety margin: line height ~1.2x the font size and
+        monospace "MM:SS" ~3x wide, so the divisors keep the digits inside
+        the cell at any window size.
+        """
+        return max(28, min(120, int(min(height / 1.5, width / 3.6))))
+
+
+    class PomodoroWindow(Gtk.ApplicationWindow):
+        """Thin GTK view of a PomodoroEngine.
+
+        Frameless compact widget: top bar (period dot + name, hide-time
+        toggle, close "x"), countdown whose font scales with the window,
+        message line, bottom row (Start/Pause, Settings, resize grip).
+        Dragging anywhere moves the window (GtkWindowHandle). The opacity
+        slider and daily report live inside the settings panel.
+        """
 
         POLL_MS = 200       # countdown refresh interval
         MESSAGE_MS = 4000   # transition message visible ~4 seconds (spec §2.4)
-        MIN_WIDTH = 300     # spec §2.6
-        MIN_HEIGHT = 180
+        MIN_WIDTH = 220     # compact minimum window size
+        MIN_HEIGHT = 140
+        DESIGN_HEIGHT = 210  # window height the base font size is designed for
+        BASE_FONT_PT = 10.0
+        MIN_SCALE = 0.6
+        MAX_SCALE = 1.8
+        SCALE_STEP = 0.05
 
-        def __init__(self, root: "tk.Tk", engine: PomodoroEngine) -> None:
-            self.root = root
+        def __init__(self, app: "PomodoroApp", engine: PomodoroEngine) -> None:
+            super().__init__(application=app, title="Pomodoro")
             self.engine = engine
-            self.hide_var = tk.BooleanVar(value=False)
-            self._message_after_id: Optional[str] = None
-            self._configure_window()
+            self._hide = False            # view state: hide the countdown
+            self._opacity_percent = 100   # view state: window opacity
+            self._poll_id = 0
+            self._message_id = 0
+            self._scale_bucket = None     # last applied UI-scale bucket
+            self._last_font_pt = self.BASE_FONT_PT
+            self._last_allocated = (0, 0)  # last size seen by the tick poll
+            self._settings_window = None  # open settings dialog, if any
+            self._dots_n = 0              # session dots currently built
+            self._dot_labels = []
+            self.add_css_class("main")    # target of the scalable font rule
+            self.set_decorated(False)     # frameless window
+            self.set_default_size(300, 210)
+            self.set_resizable(True)
             self._build_widgets()
             self._render()
-            self._poll()
+            # Size changes are detected by polling the allocation on frame
+            # ticks: do_size_allocate vfunc overrides do not fire reliably
+            # in this PyGObject/GTK combination.
+            self.main_box.add_tick_callback(self._on_tick)
+            self._poll_id = GLib.timeout_add(self.POLL_MS, self._poll)
+            self.connect("destroy", self._on_destroy)
 
         # -- construction (display only) ----------------------------------
 
-        def _configure_window(self) -> None:
-            self.root.title("Pomodoro")
-            self.root.geometry("320x220")
-            self.root.minsize(self.MIN_WIDTH, self.MIN_HEIGHT)
-            self.root.attributes("-topmost", True)  # always on top (spec §2.6)
-            self.root.configure(bg=BG)
-
-        def _button(self, parent, text, command):
-            return tk.Button(
-                parent, text=text, command=command,
-                bg=BUTTON_BG, fg=FG,
-                activebackground="#45475a", activeforeground=FG,
-                relief="flat", padx=10, pady=4,
-            )
+        def _flat_button(self, label: str, callback) -> "Gtk.Button":
+            button = Gtk.Button(label=label)
+            button.add_css_class("flat")
+            button.connect("clicked", callback)
+            return button
 
         def _build_widgets(self) -> None:
-            # Row 1: status label (left) + "Hide time" checkbox (right)
-            top = tk.Frame(self.root, bg=BG)
-            top.pack(fill="x", padx=10, pady=(10, 0))
-            self.status_label = tk.Label(top, bg=BG, font=("Sans", 12, "bold"))
-            self.status_label.pack(side="left")
-            tk.Checkbutton(
-                top, text="Hide time", variable=self.hide_var, command=self._render,
-                bg=BG, fg=FG, selectcolor=BUTTON_BG,
-                activebackground=BG, activeforeground=FG,
-            ).pack(side="right")
+            self._content = Gtk.WindowHandle()  # drag anywhere to move
+            self.main_box = Gtk.Box(
+                orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            self.main_box.set_margin_top(10)
+            self.main_box.set_margin_bottom(10)
+            self.main_box.set_margin_start(12)
+            self.main_box.set_margin_end(12)
+            self.main_box.set_size_request(self.MIN_WIDTH, self.MIN_HEIGHT)
 
-            # Row 2: large monospace countdown
-            self.time_label = tk.Label(
-                self.root, bg=BG, fg=FG, font=("Monospace", 44, "bold"))
-            self.time_label.pack(fill="both", expand=True, padx=10)
+            # Top bar: period dot + name (left), hide toggle + close (right)
+            top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            self.dot = Gtk.Label(label="●")
+            self.dot.add_css_class("dot")
+            self.status = Gtk.Label()
+            self.status.add_css_class("status")
+            self.status.set_halign(Gtk.Align.START)
+            spacer = Gtk.Label()
+            spacer.set_hexpand(True)
+            self.hide_button = self._flat_button("Hide time",
+                                                 self._on_hide_toggle)
+            self.close_button = self._flat_button("×", lambda _b: self.close())
+            self.close_button.add_css_class("close")
+            for w in (self.dot, self.status, spacer,
+                      self.hide_button, self.close_button):
+                top.append(w)
 
-            # Row 3: transition message line
-            self.message_label = tk.Label(self.root, bg=BG, fg=FG, font=("Sans", 10))
-            self.message_label.pack(fill="x", padx=10)
+            # Large monospace countdown, drawn with cairo on a DrawingArea:
+            # a DrawingArea's minimum size is fixed (unlike a Label, whose
+            # minimum grows with its font and would lock the window size in
+            # a feedback loop), so the window can always shrink freely.
+            self.countdown = Gtk.DrawingArea()
+            self.countdown.set_size_request(60, 30)
+            self.countdown.set_hexpand(True)
+            self.countdown.set_vexpand(True)
+            self.countdown.set_draw_func(self._draw_countdown)
+            self._countdown_text = ""
 
-            # Row 4: Start/Pause toggle button
-            self.toggle_button = self._button(self.root, "Start", self._on_toggle)
-            self.toggle_button.pack(pady=6)
+            # Session progress dots: filled = focus sessions done in this
+            # cycle, empty = sessions left until the long break.
+            self.dots_box = Gtk.Box(
+                orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            self.dots_box.set_halign(Gtk.Align.CENTER)
 
-            # Row 5: Settings | Report (left), opacity slider (right)
-            bottom = tk.Frame(self.root, bg=BG)
-            bottom.pack(fill="x", padx=10, pady=(0, 10))
-            self._button(bottom, "Settings", self._open_settings).pack(side="left")
-            self._button(bottom, "Report", self._open_report).pack(
-                side="left", padx=(6, 0))
-            tk.Label(bottom, text="Opacity", bg=BG, fg=FG).pack(side="right")
-            self.opacity_slider = tk.Scale(
-                bottom, from_=20, to=100, orient="horizontal", showvalue=False,
-                bg=BG, fg=FG, highlightthickness=0,
-                troughcolor=BUTTON_BG, command=self._on_opacity,
-            )
-            self.opacity_slider.set(100)
-            self.opacity_slider.pack(side="right")
+            # Transition message line
+            self.message = Gtk.Label()
+            self.message.add_css_class("message")
+            self.message.set_halign(Gtk.Align.CENTER)
+
+            # Bottom row: Start/Pause (expand), Settings, resize grip
+            bottom = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            self.toggle_button = self._flat_button("Start", self._on_toggle)
+            self.toggle_button.set_hexpand(True)
+            self.settings_button = self._flat_button(
+                "Settings", lambda _b: self._open_settings())
+            self.grip = Gtk.Label(label="◢")
+            self.grip.add_css_class("grip")
+            self.grip.set_cursor(Gdk.Cursor.new_from_name("se-resize"))
+            drag = Gtk.GestureDrag()
+            self.grip.add_controller(drag)
+            drag.connect("drag-begin", self._on_grip_drag_begin)
+            for w in (self.toggle_button, self.settings_button, self.grip):
+                bottom.append(w)
+
+            for w in (top, self.countdown, self.dots_box,
+                      self.message, bottom):
+                self.main_box.append(w)
+            self._content.set_child(self.main_box)
+            self.set_child(self._content)
 
         # -- event forwarding (no logic) -----------------------------------
 
-        def _on_toggle(self) -> None:
+        def _on_toggle(self, _button) -> None:
             self.engine.toggle()
             self._render()
 
-        def _on_opacity(self, value: str) -> None:
+        def _on_hide_toggle(self, _button) -> None:
+            self._hide = not self._hide
+            self._render()
+
+        def _on_opacity(self, value: float) -> None:
+            # Apply to the window itself so the background becomes
+            # translucent too, not just the content widgets — and to the
+            # settings dialog as well while it is open.
+            self._opacity_percent = int(value)
+            alpha = value / 100.0
+            self.set_opacity(alpha)
+            if self._settings_window is not None:
+                try:
+                    self._settings_window.set_opacity(alpha)
+                except Exception:
+                    self._settings_window = None  # stale ref; drop it
+
+        def _on_tick(self, _widget, _frame_clock) -> bool:
+            # Frame-tick polling of the allocation: do_size_allocate vfunc
+            # overrides do not fire reliably in this PyGObject/GTK build,
+            # so size changes are detected by reading it every frame.
+            w = self.main_box.get_allocated_width()
+            h = self.main_box.get_allocated_height()
+            if w > 1 and h > 1 and (w, h) != self._last_allocated:
+                self._last_allocated = (w, h)
+                self._apply_size(w, h)
+            return True  # keep ticking
+
+        def _apply_size(self, width: int, height: int) -> None:
+            # UI-wide scale from the window height, quantized so the
+            # stylesheet is only reloaded when the scale actually changes.
+            scale = max(self.MIN_SCALE,
+                        min(self.MAX_SCALE, height / self.DESIGN_HEIGHT))
+            bucket = round(scale / self.SCALE_STEP) * self.SCALE_STEP
+            if bucket != self._scale_bucket:
+                self._scale_bucket = bucket
+                GLib.idle_add(self._apply_scale, bucket)
+        def _apply_scale(self, bucket: float) -> bool:
+            self._last_font_pt = round(self.BASE_FONT_PT * bucket, 1)
+            _install_css(self._last_font_pt)
+            return False  # one-shot idle
+
+        def _on_grip_drag_begin(self, gesture, _x: float, _y: float) -> None:
+            # Best-effort corner resize; GTK's native edge resize may also
+            # work. The whole body is guarded: the grip must never crash
+            # the app, whatever the GTK version's API looks like.
             try:
-                self.root.attributes("-alpha", float(value) / 100.0)
-            except tk.TclError:
-                pass  # no compositing WM: silently ignored (spec §2.6)
+                surface = self.get_surface()
+                event = gesture.get_current_event()
+                if surface is None or event is None:
+                    return
+                _ok, x, y = event.get_position()
+                button = gesture.get_current_button()
+                timestamp = event.get_time()
+                device = (event.get_device()
+                          if hasattr(event, "get_device") else None)
+                if hasattr(surface, "begin_resize"):  # newer GTK4
+                    surface.begin_resize(Gdk.SurfaceEdge.SOUTH_EAST, device,
+                                         button, x, y, timestamp)
+                elif hasattr(surface, "begin_resize_drag"):  # older GTK4
+                    surface.begin_resize_drag(Gdk.SurfaceEdge.SOUTH_EAST,
+                                              button, x, y, timestamp)
+            except Exception:
+                pass
 
         # -- rendering ------------------------------------------------------
 
-        def _poll(self) -> None:
+        def _poll(self) -> bool:
             transition = self.engine.tick()
             if transition is not None:
                 self._show_message(transition.message)
             self._render()
-            self.root.after(self.POLL_MS, self._poll)
+            return True  # keep the GLib timeout running
 
         def _render(self) -> None:
             period = self.engine.period
-            self.status_label.config(
-                text=Period.display_name(period).upper(),
-                fg=Period.color(period),
-            )
-            self.time_label.config(
-                text=self.engine.display_time(hide=self.hide_var.get()))
-            self.toggle_button.config(
-                text="Pause" if self.engine.running else "Start")
+            period_class = "period-" + period
+            self.dot.set_css_classes(["dot", period_class])
+            self.status.set_css_classes(["status", period_class])
+            self.status.set_text(Period.display_name(period).upper())
+            self._countdown_text = self.engine.display_time(hide=self._hide)
+            self.countdown.queue_draw()
+            self.toggle_button.set_label(
+                "Pause" if self.engine.running else "Start")
+            self.hide_button.set_label(
+                "Show time" if self._hide else "Hide time")
+            self._render_dots()
+
+        def _render_dots(self) -> None:
+            """Session progress: one dot per focus session before the long
+            break; filled dots are done, empty dots are still to come."""
+            n = self.engine.settings.sessions_before_long_break
+            filled = min(self.engine.focus_count, n)
+            if n != self._dots_n:
+                self._dots_n = n
+                child = self.dots_box.get_first_child()
+                while child is not None:
+                    nxt = child.get_next_sibling()
+                    self.dots_box.remove(child)
+                    child = nxt
+                self._dot_labels = []
+                for _ in range(n):
+                    label = Gtk.Label(label="●")
+                    self.dots_box.append(label)
+                    self._dot_labels.append(label)
+            for i, label in enumerate(self._dot_labels):
+                classes = ["session-dot"]
+                if i < filled:
+                    classes.append("filled")
+                label.set_css_classes(classes)
+
+        def _draw_countdown(self, _area, cr, width: int, height: int) -> None:
+            """Render the countdown centered, at a font size that fits the
+            current cell (recomputed every frame, so it always fits)."""
+            text = self._countdown_text
+            if not text:
+                return
+            cr.select_font_face("monospace", cairo.FONT_SLANT_NORMAL,
+                                cairo.FONT_WEIGHT_BOLD)
+            cr.set_font_size(_countdown_font_px(width, height))
+            xb, yb, tw, th, _xa, _ya = cr.text_extents(text)
+            cr.set_source_rgb(0.902, 0.902, 0.902)  # FG #e6e6e6
+            cr.move_to((width - tw) / 2 - xb, (height - th) / 2 - yb)
+            cr.show_text(text)
 
         def _show_message(self, text: str) -> None:
-            self.message_label.config(text=text)
-            if self._message_after_id is not None:
-                self.root.after_cancel(self._message_after_id)
-            self._message_after_id = self.root.after(
+            self.message.set_text(text)
+            if self._message_id:
+                GLib.source_remove(self._message_id)
+            self._message_id = GLib.timeout_add(
                 self.MESSAGE_MS, self._clear_message)
 
-        def _clear_message(self) -> None:
-            self.message_label.config(text="")
-            self._message_after_id = None
+        def _clear_message(self) -> bool:
+            self.message.set_text("")
+            self._message_id = 0
+            return False  # one-shot timeout
 
-        # -- settings panel (spec §2.3) --------------------------------------
+        def _on_destroy(self, _window) -> None:
+            if self._poll_id:
+                GLib.source_remove(self._poll_id)
+                self._poll_id = 0
+            if self._message_id:
+                GLib.source_remove(self._message_id)
+                self._message_id = 0
+
+        # -- settings panel: values + opacity slider + daily report ---------
+
+        def _spin_row(self, box, label_text, value, lower, upper):
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            label = Gtk.Label(label=label_text)
+            label.set_hexpand(True)
+            label.set_halign(Gtk.Align.START)
+            adjustment = Gtk.Adjustment(
+                value=value, lower=lower, upper=upper,
+                step_increment=1, page_increment=5,
+            )
+            spin = Gtk.SpinButton(adjustment=adjustment, numeric=True)
+            spin.set_size_request(80, -1)
+            row.append(label)
+            row.append(spin)
+            box.append(row)
+            return spin
 
         def _open_settings(self) -> None:
-            win = tk.Toplevel(self.root)
-            win.title("Settings")
-            win.configure(bg=BG)
-            win.transient(self.root)
+            win = Gtk.Window(title="Settings")
+            # Register with the application so it is tracked in
+            # get_windows() and the app stays alive while it is open.
+            win.set_application(self.get_application())
+            win.set_transient_for(self)
+            win.set_modal(True)
+            # Mirror the main window's opacity onto the dialog, and keep
+            # tracking it so later slider changes reach it too.
+            self._settings_window = win
+            win.set_opacity(self._opacity_percent / 100.0)
             s = self.engine.settings
-            vars_ = {
-                "focus": tk.IntVar(value=s.focus_minutes),
-                "short": tk.IntVar(value=s.short_break_minutes),
-                "long": tk.IntVar(value=s.long_break_minutes),
-                "sessions": tk.IntVar(value=s.sessions_before_long_break),
-                "auto_breaks": tk.BooleanVar(value=s.auto_start_breaks),
-                "auto_focus": tk.BooleanVar(value=s.auto_start_focus),
-            }
-            rows = [
-                ("Focus duration (min)", "focus", 1, 180),
-                ("Short break (min)", "short", 1, 60),
-                ("Long break (min)", "long", 1, 120),
-                ("Sessions before long break", "sessions", 1, 20),
-            ]
-            for i, (label, key, lo, hi) in enumerate(rows):
-                tk.Label(win, text=label, bg=BG, fg=FG).grid(
-                    row=i, column=0, sticky="w", padx=10, pady=4)
-                tk.Spinbox(
-                    win, from_=lo, to=hi, textvariable=vars_[key], width=6,
-                    bg=BUTTON_BG, fg=FG, buttonbackground=BUTTON_BG,
-                ).grid(row=i, column=1, padx=10)
-            r = len(rows)
-            for j, (label, key) in enumerate([
-                ("Auto-start breaks", "auto_breaks"),
-                ("Auto-start focus periods", "auto_focus"),
-            ]):
-                tk.Checkbutton(
-                    win, text=label, variable=vars_[key],
-                    bg=BG, fg=FG, selectcolor=BUTTON_BG,
-                    activebackground=BG, activeforeground=FG,
-                ).grid(row=r + j, column=0, columnspan=2, sticky="w", padx=10)
-            error = tk.Label(win, text="", bg=BG, fg=ERROR_FG)
-            error.grid(row=r + 2, column=0, columnspan=2, sticky="w", padx=10)
+            body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            for side in ("top", "bottom", "start", "end"):
+                getattr(body, f"set_margin_{side}")(16)
 
-            def on_ok() -> None:
+            focus_spin = self._spin_row(body, "Focus duration (min)",
+                                        s.focus_minutes, 1, 180)
+            short_spin = self._spin_row(body, "Short break (min)",
+                                        s.short_break_minutes, 1, 60)
+            long_spin = self._spin_row(body, "Long break (min)",
+                                       s.long_break_minutes, 1, 120)
+            sessions_spin = self._spin_row(body, "Sessions before long break",
+                                           s.sessions_before_long_break, 1, 20)
+
+            breaks_check = Gtk.CheckButton(label="Auto-start breaks")
+            breaks_check.set_active(s.auto_start_breaks)
+            body.append(breaks_check)
+            focus_check = Gtk.CheckButton(label="Auto-start focus periods")
+            focus_check.set_active(s.auto_start_focus)
+            body.append(focus_check)
+
+            # Opacity slider (spec §2.2; lives here, not on the main window)
+            opacity_row = Gtk.Box(
+                orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            opacity_label = Gtk.Label(label="Opacity")
+            opacity_label.set_halign(Gtk.Align.START)
+            opacity_label.set_hexpand(True)
+            opacity_adj = Gtk.Adjustment(
+                value=self._opacity_percent, lower=20, upper=100,
+                step_increment=1, page_increment=5,
+            )
+            opacity_scale = Gtk.Scale(
+                orientation=Gtk.Orientation.HORIZONTAL,
+                adjustment=opacity_adj,
+            )
+            opacity_scale.set_draw_value(False)
+            opacity_scale.set_size_request(160, -1)
+            opacity_scale.connect(
+                "value-changed",
+                lambda scale: self._on_opacity(scale.get_value()),
+            )
+            opacity_row.append(opacity_label)
+            opacity_row.append(opacity_scale)
+            body.append(opacity_row)
+
+            # Daily report (spec §2.5; lives here, not on the main window)
+            report_label = Gtk.Label(label="Daily report")
+            report_label.set_halign(Gtk.Align.START)
+            body.append(report_label)
+            scrolled = Gtk.ScrolledWindow()
+            scrolled.set_size_request(-1, 150)
+            scrolled.set_policy(Gtk.PolicyType.AUTOMATIC,
+                                Gtk.PolicyType.AUTOMATIC)
+            view = Gtk.TextView()
+            view.set_editable(False)
+            view.set_cursor_visible(False)
+            view.set_monospace(True)
+            view.add_css_class("report")
+            view.get_buffer().set_text(
+                format_report(self.engine.log.focus_sessions_by_day()))
+            scrolled.set_child(view)
+            body.append(scrolled)
+
+            error = Gtk.Label()
+            error.add_css_class("error")
+            error.set_halign(Gtk.Align.START)
+            body.append(error)
+
+            previous_opacity = self._opacity_percent
+            applied = False
+
+            def on_ok(_button) -> None:
+                nonlocal applied
                 try:
                     self.engine.update_settings(Settings(
-                        focus_minutes=vars_["focus"].get(),
-                        short_break_minutes=vars_["short"].get(),
-                        long_break_minutes=vars_["long"].get(),
-                        sessions_before_long_break=vars_["sessions"].get(),
-                        auto_start_breaks=vars_["auto_breaks"].get(),
-                        auto_start_focus=vars_["auto_focus"].get(),
+                        focus_minutes=focus_spin.get_value_as_int(),
+                        short_break_minutes=short_spin.get_value_as_int(),
+                        long_break_minutes=long_spin.get_value_as_int(),
+                        sessions_before_long_break=(
+                            sessions_spin.get_value_as_int()),
+                        auto_start_breaks=breaks_check.get_active(),
+                        auto_start_focus=focus_check.get_active(),
                     ))
-                except (ValueError, tk.TclError) as exc:
-                    error.config(text=str(exc))
+                except ValueError as exc:
+                    error.set_text(str(exc))
                     return
-                win.destroy()
+                applied = True
+                win.close()
 
-            buttons = tk.Frame(win, bg=BG)
-            buttons.grid(row=r + 3, column=0, columnspan=2, pady=8)
-            self._button(buttons, "OK", on_ok).pack(side="left", padx=4)
-            self._button(buttons, "Cancel", win.destroy).pack(side="left", padx=4)
+            def on_close_request(_win) -> bool:
+                # Cancel / Esc / title-bar X: revert the live opacity
+                # preview to what it was before the dialog opened.
+                if not applied:
+                    self._on_opacity(previous_opacity)
+                # The dialog is closing either way (OK or Cancel). GTK4
+                # emits ::destroy only at finalization, so clear the
+                # reference here instead of relying on that signal.
+                self._settings_window = None
+                return False  # allow the close
 
-        # -- report view (spec §2.5) -----------------------------------------
+            win.connect("close-request", on_close_request)
 
-        def _open_report(self) -> None:
-            win = tk.Toplevel(self.root)
-            win.title("Daily report")
-            win.configure(bg=BG)
-            win.transient(self.root)
-            text = tk.Text(win, width=42, height=20, bg="#262636", fg=FG,
-                           relief="flat", padx=8, pady=8)
-            text.pack(padx=10, pady=10)
-            report = format_report(self.engine.log.focus_sessions_by_day())
-            text.insert("1.0", report)
-            text.config(state="disabled")
-            self._button(win, "Close", win.destroy).pack(pady=(0, 10))
+            buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            buttons.set_halign(Gtk.Align.END)
+            ok_button = self._flat_button("OK", on_ok)
+            cancel_button = self._flat_button("Cancel", lambda _b: win.close())
+            buttons.append(ok_button)
+            buttons.append(cancel_button)
+            body.append(buttons)
+
+            win.set_child(body)
+            win.present()
+
+
+    class PomodoroApp(Gtk.Application):
+        """Application shell; owns the single PomodoroWindow."""
+
+        def __init__(self, engine: PomodoroEngine) -> None:
+            super().__init__(
+                application_id="io.github.salamander16.PomodoroTimer")
+            self.engine = engine
+            self.window: Optional[PomodoroWindow] = None
+            self.connect("activate", self._on_activate)
+
+        def _on_activate(self, _app) -> None:
+            if self.window is None:
+                _install_css()
+                self.window = PomodoroWindow(self, self.engine)
+            self.window.present()
+
+
+def _gtk_bell() -> None:
+    """Last-resort notification sound: the desktop bell (best effort)."""
+    try:
+        display = Gdk.Display.get_default()
+        if display is not None:
+            display.beep()
+    except Exception:
+        pass
 
 
 def main() -> None:
-    if tk is None:
+    if not GTK_AVAILABLE:
         raise SystemExit(
-            "Tkinter is required (Debian/Ubuntu: sudo apt install python3-tk)."
+            "GTK 4 + PyGObject + pycairo are required (Debian/Ubuntu: "
+            "sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-4.0)."
         )
-    root = tk.Tk()
-    # Closing the window destroys root and ends mainloop: the app fully quits
-    # (no tray, no background process — spec §2.6).
     engine = PomodoroEngine(
-        notifier=lambda: play_notification_sound(bell=root.bell))
-    PomodoroApp(root, engine)
-    root.mainloop()
+        notifier=lambda: play_notification_sound(bell=_gtk_bell))
+    # Closing the window ends the application: no tray, no background
+    # process (spec §2.6). Always-on-top is unavailable on GNOME/Wayland
+    # (see module docstring) — approved deviation from spec §2.6.
+    PomodoroApp(engine).run(None)
 
 
 if __name__ == "__main__":
