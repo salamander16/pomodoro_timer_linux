@@ -762,8 +762,9 @@ if GTK_AVAILABLE:
                                                  scale=True)
             self.hide_button.add_css_class("big")  # 150% size
             self.settings_button = self._flat_button(
-                "Settings", lambda _b: self._open_settings(), scale=True)
+                "⚙", lambda _b: self._open_settings(), scale=True)
             self.settings_button.add_css_class("big")  # 150% size
+            self.settings_button.set_tooltip_text("Settings")
             self.close_button = self._flat_button("×", lambda _b: self.close(),
                                                   scale=True)
             self.close_button.add_css_class("close")
@@ -795,13 +796,16 @@ if GTK_AVAILABLE:
             self.message.set_halign(Gtk.Align.CENTER)
             self.message.set_visible(False)
 
-            # Bottom row: Start/Pause centered (natural width, not stretched),
-            # resize grip at the right corner. Settings lives in the top bar.
-            bottom = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+            # Bottom row: CenterBox centers Start/Pause against the full
+            # window width, while the resize grip stays at the right corner.
+            # A plain Box would center the button only in the space left of
+            # the grip, making it visibly offset from the session dots.
+            bottom = Gtk.CenterBox()
+            bottom.set_hexpand(True)
             self.toggle_button = self._flat_button("Start", self._on_toggle,
                                                    scale=True)
             self.toggle_button.add_css_class("start")  # 200% size
-            self.toggle_button.set_hexpand(True)
+            self.toggle_button.set_hexpand(False)
             self.toggle_button.set_halign(Gtk.Align.CENTER)
             self.grip = Gtk.Label(label="◢")
             self.grip.add_css_class("grip")
@@ -809,8 +813,8 @@ if GTK_AVAILABLE:
             drag = Gtk.GestureDrag()
             self.grip.add_controller(drag)
             drag.connect("drag-begin", self._on_grip_drag_begin)
-            for w in (self.toggle_button, self.grip):
-                bottom.append(w)
+            bottom.set_center_widget(self.toggle_button)
+            bottom.set_end_widget(self.grip)
 
             for w in (top, self.countdown, self.dots_box,
                       self.message, bottom):

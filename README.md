@@ -29,10 +29,10 @@ it is a thin view with no implementation code.
 - **Frameless** (no title bar): drag anywhere on the window to move it,
   the small **×** button in the top-right corner quits, and the subtle
   **◢** grip in the bottom-right corner resizes.
-- Layout: the top bar holds the period dot + name, **Hide time**,
-  **Settings** (upper right) and **×**; the **Start/Pause** button sits
-  centered in the bottom row. Settings-dialog buttons keep a fixed size
-  while the main window's buttons scale.
+- Layout: the top bar holds the period dot + name, **Hide time**, the
+  **⚙ Settings** button (upper right, with tooltip) and **×**; the
+  **Start/Pause** button sits centered in the bottom row. Settings-dialog
+  buttons keep a fixed size while the main window's buttons scale.
 - Compact and resizable down to **220×140**; the **whole UI scales** with
   the window — compact buttons and labels (CSS regenerated at 0.6–1.8×
   scale) and a large cairo-drawn countdown that always fits its cell.
