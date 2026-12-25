@@ -1,7 +1,7 @@
 # Pomodoro Timer (Linux)
 
 A compact, always-on-top Pomodoro widget for Linux. **Python 3.8+, stdlib +
-Tkinter only** — no third-party packages. Built to `spec.md`.
+Tkinter only** — no third-party packages.
 
 ## Run
 
