@@ -1,8 +1,8 @@
 # Pomodoro Timer (Linux)
 
 A compact, frameless Pomodoro widget for Linux. **Python 3 + GTK 4
-(PyGObject)** for the GUI; the timer logic core is pure stdlib. Built to
-`spec.md`, with the deviations noted below.
+(PyGObject)** for the GUI; the timer logic core is pure stdlib, with
+deviations from `spec.md` noted below.
 
 ## Run
 
@@ -12,7 +12,7 @@ python3 pomodoro.py
 
 Requires GTK 4 + PyGObject (Debian/Ubuntu: `sudo apt install python3-gi
 gir1.2-gtk-4.0` — already present on most Ubuntu desktops). Runs natively
-on Wayland.
+on Wayland. The window starts at 250×160.
 
 ## Test
 
@@ -29,6 +29,10 @@ it is a thin view with no implementation code.
 - **Frameless** (no title bar): drag anywhere on the window to move it,
   the small **×** button in the top-right corner quits, and the subtle
   **◢** grip in the bottom-right corner resizes.
+- Layout: the top bar holds the period dot + name, **Hide time**,
+  **Settings** (upper right) and **×**; the **Start/Pause** button sits
+  centered in the bottom row. Settings-dialog buttons keep a fixed size
+  while the main window's buttons scale.
 - Compact and resizable down to **220×140**; the **whole UI scales** with
   the window — compact buttons and labels (CSS regenerated at 0.6–1.8×
   scale) and a large cairo-drawn countdown that always fits its cell.
@@ -60,12 +64,18 @@ it is a thin view with no implementation code.
   main window and the settings dialog, OK keeps it, Cancel/Esc reverts)
   and the daily report (per day the focus session count and each
   session's start/end time; breaks are stored but not shown).
+  **Settings are saved automatically** when you click OK and restored on
+  the next start.
 
 ## Data
 
 Completed sessions are appended to `~/.local/share/pomodoro/sessions.json`
 (`$XDG_DATA_HOME` is respected). Each entry:
 `{date: YYYY-MM-DD, start: HH:MM:SS, end: HH:MM:SS, period, minutes}`.
+
+Settings are stored in `~/.config/pomodoro/settings.json`
+(`$XDG_CONFIG_HOME` is respected) whenever you confirm the settings panel;
+missing or corrupt files fall back to the defaults.
 
 ## Architecture
 

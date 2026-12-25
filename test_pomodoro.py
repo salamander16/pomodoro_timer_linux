@@ -28,10 +28,13 @@ from pomodoro import (
     Settings,
     SOUND_CANDIDATES,
     default_log_path,
+    default_settings_path,
     format_clock,
     format_display,
     format_report,
+    load_settings,
     play_notification_sound,
+    save_settings,
 )
 
 
@@ -890,6 +893,102 @@ class TestFullWorkflow(EngineTestCase):
         self.assertEqual(entries[1].start, "09:25:00")
         self.assertEqual(entries[1].end, "09:30:00")
         self.assertEqual(entries[1].period, Period.SHORT_BREAK)
+
+
+class TestSettingsPersistence(unittest.TestCase):
+    """Settings are stored as JSON so they survive restarts (user request)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "config" / "settings.json"
+
+    def write(self, text):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(text, encoding="utf-8")
+
+    def test_default_path_respects_xdg_config_home(self):
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": "/tmp/xdg-config"}):
+            self.assertEqual(default_settings_path(),
+                             Path("/tmp/xdg-config/pomodoro/settings.json"))
+
+    def test_default_path_falls_back_to_dot_config(self):
+        env = {k: v for k, v in os.environ.items() if k != "XDG_CONFIG_HOME"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            with mock.patch.dict(os.environ, {"HOME": "/home/testuser"}):
+                self.assertEqual(
+                    default_settings_path(),
+                    Path("/home/testuser/.config/pomodoro/settings.json"))
+
+    def test_save_and_load_round_trip(self):
+        settings = Settings(focus_minutes=30, short_break_minutes=7,
+                            long_break_minutes=20, sessions_before_long_break=3,
+                            auto_start_breaks=False, auto_start_focus=True)
+        save_settings(settings, self.path)
+        self.assertEqual(load_settings(self.path), settings)
+
+    def test_save_creates_parent_directories(self):
+        self.assertFalse(self.path.parent.exists())
+        save_settings(Settings(), self.path)
+        self.assertTrue(self.path.exists())
+
+    def test_load_missing_file_returns_defaults(self):
+        self.assertEqual(load_settings(self.path), Settings())
+
+    def test_load_corrupt_json_returns_defaults(self):
+        self.write("{not json")
+        self.assertEqual(load_settings(self.path), Settings())
+
+    def test_load_non_dict_returns_defaults(self):
+        self.write("[1, 2, 3]")
+        self.assertEqual(load_settings(self.path), Settings())
+
+    def test_load_invalid_values_returns_defaults(self):
+        for bad in ({"focus_minutes": 0}, {"focus_minutes": "25"},
+                    {"sessions_before_long_break": -1},
+                    {"auto_start_breaks": "yes"}):
+            self.write(json.dumps(bad))
+            self.assertEqual(load_settings(self.path), Settings(), bad)
+
+    def test_load_partial_file_keeps_defaults_for_missing_fields(self):
+        self.write(json.dumps({"focus_minutes": 30}))
+        loaded = load_settings(self.path)
+        self.assertEqual(loaded.focus_minutes, 30)
+        self.assertEqual(loaded.short_break_minutes, 5)
+        self.assertTrue(loaded.auto_start_breaks)
+        self.assertFalse(loaded.auto_start_focus)
+
+    def test_load_ignores_unknown_fields(self):
+        self.write(json.dumps({"focus_minutes": 30, "future_field": 1}))
+        self.assertEqual(load_settings(self.path).focus_minutes, 30)
+
+    def test_validate_rejects_non_boolean_auto_start(self):
+        with self.assertRaises(ValueError):
+            Settings(auto_start_breaks="yes").validate()
+        with self.assertRaises(ValueError):
+            Settings(auto_start_focus=1).validate()
+
+    def test_engine_persists_on_update_settings(self):
+        log = SessionLog(Path(self.tmp.name) / "sessions.json")
+        engine = PomodoroEngine(log=log, settings_path=self.path)
+        custom = Settings(focus_minutes=45, auto_start_focus=True)
+        engine.update_settings(custom)
+        self.assertEqual(load_settings(self.path), custom)
+
+    def test_engine_without_settings_path_does_no_io(self):
+        log = SessionLog(Path(self.tmp.name) / "sessions.json")
+        engine = PomodoroEngine(log=log)
+        with mock.patch("pomodoro.save_settings") as save_mock:
+            engine.update_settings(Settings(focus_minutes=45))
+        save_mock.assert_not_called()
+
+    def test_engine_applies_settings_even_if_save_fails(self):
+        log = SessionLog(Path(self.tmp.name) / "sessions.json")
+        engine = PomodoroEngine(log=log, settings_path=self.path)
+        with mock.patch("pomodoro.save_settings",
+                        side_effect=OSError("disk full")):
+            engine.update_settings(Settings(focus_minutes=45))
+        self.assertEqual(engine.settings.focus_minutes, 45)
 
 
 if __name__ == "__main__":

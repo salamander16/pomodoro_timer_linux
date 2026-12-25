@@ -33,7 +33,7 @@ import os
 import shutil
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, fields
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
@@ -105,6 +105,10 @@ class Settings:
             raise ValueError(
                 f"sessions_before_long_break must be a positive integer, got {n!r}"
             )
+        for name in ("auto_start_breaks", "auto_start_focus"):
+            value = getattr(self, name)
+            if not isinstance(value, bool):
+                raise ValueError(f"{name} must be a boolean, got {value!r}")
 
     def minutes_for(self, period: str) -> int:
         Period.check(period)
@@ -123,6 +127,45 @@ class Settings:
         if Period.is_break(next_period):
             return self.auto_start_breaks
         return self.auto_start_focus
+
+
+def default_settings_path() -> Path:
+    """XDG-compliant settings path: $XDG_CONFIG_HOME/pomodoro/settings.json,
+    defaulting to ~/.config/pomodoro/settings.json."""
+    xdg_config = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg_config) if xdg_config else Path.home() / ".config"
+    return base / "pomodoro" / "settings.json"
+
+
+def load_settings(path: Path) -> Settings:
+    """Load settings from a JSON file.
+
+    Missing, corrupt, or invalid files yield the defaults; unknown fields are
+    ignored and missing fields keep their defaults, so older/newer files
+    still load.
+    """
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return Settings()
+    if not isinstance(data, dict):
+        return Settings()
+    known = {f.name for f in fields(Settings)}
+    kwargs = {name: data[name] for name in known if name in data}
+    try:
+        settings = Settings(**kwargs)
+        settings.validate()
+    except (TypeError, ValueError):
+        return Settings()
+    return settings
+
+
+def save_settings(settings: Settings, path: Path) -> None:
+    """Persist settings as JSON, creating parent directories as needed."""
+    settings.validate()
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(asdict(settings), indent=2), encoding="utf-8")
 
 
 @dataclass(frozen=True)
@@ -313,10 +356,15 @@ class PomodoroEngine:
         notifier: Optional[Callable[[], None]] = None,
         mono: Callable[[], float] = time.monotonic,
         wall: Callable[[], datetime] = datetime.now,
+        settings_path: Optional[Path] = None,
     ) -> None:
         self.settings = settings if settings is not None else Settings()
         self.settings.validate()
         self.log = log if log is not None else SessionLog()
+        # When set, every update_settings() persists to this file (the caller
+        # — main() — loads the initial settings from the same path).
+        self._settings_path = (Path(settings_path)
+                               if settings_path is not None else None)
         self._notifier = notifier
         self._mono = mono
         self._wall = wall
@@ -429,11 +477,17 @@ class PomodoroEngine:
 
     def update_settings(self, settings: Settings) -> None:
         """Apply new settings. A period that has not started yet picks up its
-        new duration; a running/paused session keeps its remaining time."""
+        new duration; a running/paused session keeps its remaining time.
+        Persists to the settings file when a settings_path was given."""
         settings.validate()
         self.settings = settings
         if not self.is_session_active():
             self._remaining = float(settings.duration_seconds(self.period))
+        if self._settings_path is not None:
+            try:
+                save_settings(settings, self._settings_path)
+            except OSError:
+                pass  # best-effort persistence; in-memory settings still apply
 
 
 # ---------------------------------------------------------------------------
@@ -446,10 +500,10 @@ try:
     import gi
     gi.require_version("Gtk", "4.0")
     gi.require_version("Gdk", "4.0")
-    from gi.repository import Gdk, GLib, Gtk
+    from gi.repository import Gdk, GLib, Gtk, Pango
     GTK_AVAILABLE = True
 except (ImportError, ValueError):  # no pycairo/PyGObject or no GTK4 typelib
-    cairo = Gdk = GLib = Gtk = None  # type: ignore[assignment]
+    cairo = Gdk = GLib = Gtk = Pango = None  # type: ignore[assignment]
     GTK_AVAILABLE = False
 
 CSS_TEMPLATE = """
@@ -458,15 +512,36 @@ window.main { font-size: __FONT_PT__pt; }
 label { color: #e6e6e6; }
 button { background-image: none; }
 .flat {
+  /* Shared look + FIXED size: settings-dialog buttons keep this size
+     regardless of the main window's scale. */
   background-color: #313244; color: #e6e6e6;
   border: none; box-shadow: none;
   min-width: 0; min-height: 0;
+  border-radius: 4.5pt; padding: 2.5pt 5.5pt; font-size: 8pt;
+}
+.flat:hover { background-color: #45475a; }
+.flat:active { background-color: #3a3a50; }
+.scale {
+  /* Main-window buttons only (class "flat scale"): sizes follow the
+     window scale. Listed after .flat so these override its fixed sizes. */
   border-radius: __RADIUS__pt;
   padding: __BTN_PAD_V__pt __BTN_PAD_H__pt;
   font-size: __BTN_PT__pt;
 }
-.flat:hover { background-color: #45475a; }
-.flat:active { background-color: #3a3a50; }
+.start {
+  /* Start/Pause button: 200% of a normal main-window button. Listed after
+     .scale so these override it (the button has classes flat+scale+start). */
+  border-radius: __START_RADIUS__pt;
+  padding: __START_PAD_V__pt __START_PAD_H__pt;
+  font-size: __START_PT__pt;
+}
+.big {
+  /* Top-bar buttons (Hide time, Settings): 150% of a normal button.
+     Listed after .scale so these override it (classes flat+scale+big). */
+  border-radius: __BIG_RADIUS__pt;
+  padding: __BIG_PAD_V__pt __BIG_PAD_H__pt;
+  font-size: __BIG_PT__pt;
+}
 .close {
   padding: __CLOSE_PAD_V__pt __CLOSE_PAD_H__pt;
   font-size: __CLOSE_PT__pt;
@@ -513,14 +588,27 @@ if GTK_AVAILABLE:
             "__BTN_PAD_V__": f"{0.25 * f:.1f}",
             "__BTN_PAD_H__": f"{0.55 * f:.1f}",
             "__RADIUS__": f"{0.45 * f:.1f}",
-            "__CLOSE_PT__": f"{0.80 * f:.1f}",
-            "__CLOSE_PAD_V__": f"{0.08 * f:.1f}",
-            "__CLOSE_PAD_H__": f"{0.40 * f:.1f}",
+            # Close button: 150% of a normal button (unique to the top bar,
+            # so its ratios are simply scaled up here).
+            "__CLOSE_PT__": f"{1.20 * f:.1f}",
+            "__CLOSE_PAD_V__": f"{0.12 * f:.1f}",
+            "__CLOSE_PAD_H__": f"{0.60 * f:.1f}",
             "__DOT_PT__": f"{0.95 * f:.1f}",
-            "__STATUS_PT__": f"{1.05 * f:.1f}",
+            # Status text ("FOCUS" etc.): 150% of its previous size.
+            "__STATUS_PT__": f"{1.575 * f:.1f}",
             "__MSG_PT__": f"{0.80 * f:.1f}",
             "__GRIP_PT__": f"{0.75 * f:.1f}",
             "__SDOT_PT__": f"{0.85 * f:.1f}",
+            # Start/Pause button: 200% of a normal main-window button.
+            "__START_PT__": f"{1.60 * f:.1f}",
+            "__START_PAD_V__": f"{0.50 * f:.1f}",
+            "__START_PAD_H__": f"{1.10 * f:.1f}",
+            "__START_RADIUS__": f"{0.90 * f:.1f}",
+            # Top-bar buttons (Hide time, Settings): 150% of normal.
+            "__BIG_PT__": f"{1.20 * f:.1f}",
+            "__BIG_PAD_V__": f"{0.375 * f:.1f}",
+            "__BIG_PAD_H__": f"{0.825 * f:.1f}",
+            "__BIG_RADIUS__": f"{0.675 * f:.1f}",
         }
 
     def _install_css(font_pt: float = 10.0) -> None:
@@ -548,14 +636,21 @@ if GTK_AVAILABLE:
             _css_provider.load_from_data(css.encode("utf-8"))
 
 
+    # The countdown renders at 75% of the size that would exactly fit its
+    # cell (user preference: a bit smaller than maximum fit).
+    COUNTDOWN_SCALE = 0.75
+
     def _countdown_font_px(width: int, height: int) -> int:
         """Countdown font size in pixels for a cell of width x height.
 
         Fits with a safety margin: line height ~1.2x the font size and
         monospace "MM:SS" ~3x wide, so the divisors keep the digits inside
-        the cell at any window size.
+        the cell at any window size. The result (and its clamps) is scaled
+        by COUNTDOWN_SCALE.
         """
-        return max(28, min(120, int(min(height / 1.5, width / 3.6))))
+        fit = min(height / 1.3, width / 3.6) * COUNTDOWN_SCALE
+        return max(round(28 * COUNTDOWN_SCALE),
+                   min(round(120 * COUNTDOWN_SCALE), int(fit)))
 
 
     class PomodoroWindow(Gtk.ApplicationWindow):
@@ -570,9 +665,11 @@ if GTK_AVAILABLE:
 
         POLL_MS = 200       # countdown refresh interval
         MESSAGE_MS = 4000   # transition message visible ~4 seconds (spec §2.4)
-        MIN_WIDTH = 220     # compact minimum window size
-        MIN_HEIGHT = 140
+        MIN_WIDTH = 210     # compact minimum window size (210 + margins =
+        MIN_HEIGHT = 140    # 222px, allowing the 225px start width)
         DESIGN_HEIGHT = 210  # window height the base font size is designed for
+        DEFAULT_WIDTH = 250   # start size chosen by the user ("sweet spot")
+        DEFAULT_HEIGHT = 160
         BASE_FONT_PT = 10.0
         MIN_SCALE = 0.6
         MAX_SCALE = 1.8
@@ -593,8 +690,20 @@ if GTK_AVAILABLE:
             self._dot_labels = []
             self.add_css_class("main")    # target of the scalable font rule
             self.set_decorated(False)     # frameless window
-            self.set_default_size(300, 210)
+            self.set_default_size(self.DEFAULT_WIDTH, self.DEFAULT_HEIGHT)
             self.set_resizable(True)
+            # Install the stylesheet at the scale matching the start size,
+            # so the window's minimum size is computed with the right fonts
+            # and it actually opens at DEFAULT_WIDTH x DEFAULT_HEIGHT
+            # (installing at the generic default first would clamp it wider).
+            initial_h = self.DEFAULT_HEIGHT - 8  # top + bottom margins
+            bucket = round(max(self.MIN_SCALE,
+                               min(self.MAX_SCALE,
+                                   initial_h / self.DESIGN_HEIGHT))
+                           / self.SCALE_STEP) * self.SCALE_STEP
+            self._scale_bucket = bucket
+            self._last_font_pt = round(self.BASE_FONT_PT * bucket, 1)
+            _install_css(self._last_font_pt)
             self._build_widgets()
             self._render()
             # Size changes are detected by polling the allocation on frame
@@ -606,37 +715,52 @@ if GTK_AVAILABLE:
 
         # -- construction (display only) ----------------------------------
 
-        def _flat_button(self, label: str, callback) -> "Gtk.Button":
+        def _flat_button(self, label: str, callback,
+                         scale: bool = False) -> "Gtk.Button":
             button = Gtk.Button(label=label)
             button.add_css_class("flat")
+            if scale:
+                # Main-window buttons scale with the window; dialog buttons
+                # (no "scale" class) keep the fixed .flat size.
+                button.add_css_class("scale")
             button.connect("clicked", callback)
             return button
 
         def _build_widgets(self) -> None:
             self._content = Gtk.WindowHandle()  # drag anywhere to move
             self.main_box = Gtk.Box(
-                orientation=Gtk.Orientation.VERTICAL, spacing=6)
-            self.main_box.set_margin_top(10)
-            self.main_box.set_margin_bottom(10)
-            self.main_box.set_margin_start(12)
-            self.main_box.set_margin_end(12)
+                orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            self.main_box.set_margin_top(4)
+            self.main_box.set_margin_bottom(4)
+            self.main_box.set_margin_start(6)
+            self.main_box.set_margin_end(6)
             self.main_box.set_size_request(self.MIN_WIDTH, self.MIN_HEIGHT)
 
             # Top bar: period dot + name (left), hide toggle + close (right)
-            top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
             self.dot = Gtk.Label(label="●")
             self.dot.add_css_class("dot")
             self.status = Gtk.Label()
             self.status.add_css_class("status")
             self.status.set_halign(Gtk.Align.START)
+            # Ellipsize + expand: a long period name ("Long Break") at 150%
+            # must not force the window wider — it truncates instead.
+            self.status.set_ellipsize(Pango.EllipsizeMode.END)
+            self.status.set_hexpand(True)
             spacer = Gtk.Label()
             spacer.set_hexpand(True)
             self.hide_button = self._flat_button("Hide time",
-                                                 self._on_hide_toggle)
-            self.close_button = self._flat_button("×", lambda _b: self.close())
+                                                 self._on_hide_toggle,
+                                                 scale=True)
+            self.hide_button.add_css_class("big")  # 150% size
+            self.settings_button = self._flat_button(
+                "Settings", lambda _b: self._open_settings(), scale=True)
+            self.settings_button.add_css_class("big")  # 150% size
+            self.close_button = self._flat_button("×", lambda _b: self.close(),
+                                                  scale=True)
             self.close_button.add_css_class("close")
-            for w in (self.dot, self.status, spacer,
-                      self.hide_button, self.close_button):
+            for w in (self.dot, self.status, spacer, self.hide_button,
+                      self.settings_button, self.close_button):
                 top.append(w)
 
             # Large monospace countdown, drawn with cairo on a DrawingArea:
@@ -653,27 +777,31 @@ if GTK_AVAILABLE:
             # Session progress dots: filled = focus sessions done in this
             # cycle, empty = sessions left until the long break.
             self.dots_box = Gtk.Box(
-                orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
             self.dots_box.set_halign(Gtk.Align.CENTER)
 
-            # Transition message line
+            # Transition message line — hidden until there is a message,
+            # so it reserves no empty row in the layout.
             self.message = Gtk.Label()
             self.message.add_css_class("message")
             self.message.set_halign(Gtk.Align.CENTER)
+            self.message.set_visible(False)
 
-            # Bottom row: Start/Pause (expand), Settings, resize grip
-            bottom = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-            self.toggle_button = self._flat_button("Start", self._on_toggle)
+            # Bottom row: Start/Pause centered (natural width, not stretched),
+            # resize grip at the right corner. Settings lives in the top bar.
+            bottom = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+            self.toggle_button = self._flat_button("Start", self._on_toggle,
+                                                   scale=True)
+            self.toggle_button.add_css_class("start")  # 200% size
             self.toggle_button.set_hexpand(True)
-            self.settings_button = self._flat_button(
-                "Settings", lambda _b: self._open_settings())
+            self.toggle_button.set_halign(Gtk.Align.CENTER)
             self.grip = Gtk.Label(label="◢")
             self.grip.add_css_class("grip")
             self.grip.set_cursor(Gdk.Cursor.new_from_name("se-resize"))
             drag = Gtk.GestureDrag()
             self.grip.add_controller(drag)
             drag.connect("drag-begin", self._on_grip_drag_begin)
-            for w in (self.toggle_button, self.settings_button, self.grip):
+            for w in (self.toggle_button, self.grip):
                 bottom.append(w)
 
             for w in (top, self.countdown, self.dots_box,
@@ -709,8 +837,8 @@ if GTK_AVAILABLE:
             # Frame-tick polling of the allocation: do_size_allocate vfunc
             # overrides do not fire reliably in this PyGObject/GTK build,
             # so size changes are detected by reading it every frame.
-            w = self.main_box.get_allocated_width()
-            h = self.main_box.get_allocated_height()
+            w = self.main_box.get_width()
+            h = self.main_box.get_height()
             if w > 1 and h > 1 and (w, h) != self._last_allocated:
                 self._last_allocated = (w, h)
                 self._apply_size(w, h)
@@ -815,6 +943,7 @@ if GTK_AVAILABLE:
 
         def _show_message(self, text: str) -> None:
             self.message.set_text(text)
+            self.message.set_visible(True)
             if self._message_id:
                 GLib.source_remove(self._message_id)
             self._message_id = GLib.timeout_add(
@@ -822,6 +951,7 @@ if GTK_AVAILABLE:
 
         def _clear_message(self) -> bool:
             self.message.set_text("")
+            self.message.set_visible(False)
             self._message_id = 0
             return False  # one-shot timeout
 
@@ -988,7 +1118,8 @@ if GTK_AVAILABLE:
 
         def _on_activate(self, _app) -> None:
             if self.window is None:
-                _install_css()
+                # The window constructor installs the stylesheet at the
+                # scale matching the start size.
                 self.window = PomodoroWindow(self, self.engine)
             self.window.present()
 
@@ -1009,7 +1140,10 @@ def main() -> None:
             "GTK 4 + PyGObject + pycairo are required (Debian/Ubuntu: "
             "sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-4.0)."
         )
+    settings_path = default_settings_path()
     engine = PomodoroEngine(
+        settings=load_settings(settings_path),
+        settings_path=settings_path,
         notifier=lambda: play_notification_sound(bell=_gtk_bell))
     # Closing the window ends the application: no tray, no background
     # process (spec §2.6). Always-on-top is unavailable on GNOME/Wayland
