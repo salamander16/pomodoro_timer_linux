@@ -923,7 +923,8 @@ class TestSettingsPersistence(unittest.TestCase):
     def test_save_and_load_round_trip(self):
         settings = Settings(focus_minutes=30, short_break_minutes=7,
                             long_break_minutes=20, sessions_before_long_break=3,
-                            auto_start_breaks=False, auto_start_focus=True)
+                            auto_start_breaks=False, auto_start_focus=True,
+                            opacity_percent=60)
         save_settings(settings, self.path)
         self.assertEqual(load_settings(self.path), settings)
 
@@ -946,7 +947,8 @@ class TestSettingsPersistence(unittest.TestCase):
     def test_load_invalid_values_returns_defaults(self):
         for bad in ({"focus_minutes": 0}, {"focus_minutes": "25"},
                     {"sessions_before_long_break": -1},
-                    {"auto_start_breaks": "yes"}):
+                    {"auto_start_breaks": "yes"},
+                    {"opacity_percent": 150}):
             self.write(json.dumps(bad))
             self.assertEqual(load_settings(self.path), Settings(), bad)
 
@@ -968,10 +970,26 @@ class TestSettingsPersistence(unittest.TestCase):
         with self.assertRaises(ValueError):
             Settings(auto_start_focus=1).validate()
 
+    def test_opacity_percent_round_trip(self):
+        save_settings(Settings(opacity_percent=60), self.path)
+        self.assertEqual(load_settings(self.path).opacity_percent, 60)
+
+    def test_load_partial_file_defaults_opacity_to_100(self):
+        self.write(json.dumps({"focus_minutes": 30}))
+        self.assertEqual(load_settings(self.path).opacity_percent, 100)
+
+    def test_validate_opacity_range(self):
+        for bad in (0, 10, 19, 101, 150, "50", True, 50.5):
+            with self.assertRaises(ValueError, msg=f"opacity={bad!r}"):
+                Settings(opacity_percent=bad).validate()
+        for good in (20, 50, 100):
+            Settings(opacity_percent=good).validate()  # must not raise
+
     def test_engine_persists_on_update_settings(self):
         log = SessionLog(Path(self.tmp.name) / "sessions.json")
         engine = PomodoroEngine(log=log, settings_path=self.path)
-        custom = Settings(focus_minutes=45, auto_start_focus=True)
+        custom = Settings(focus_minutes=45, auto_start_focus=True,
+                          opacity_percent=70)
         engine.update_settings(custom)
         self.assertEqual(load_settings(self.path), custom)
 

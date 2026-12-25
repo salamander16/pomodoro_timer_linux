@@ -64,8 +64,8 @@ it is a thin view with no implementation code.
   main window and the settings dialog, OK keeps it, Cancel/Esc reverts)
   and the daily report (per day the focus session count and each
   session's start/end time; breaks are stored but not shown).
-  **Settings are saved automatically** when you click OK and restored on
-  the next start.
+  **All settings — including opacity — are saved automatically** when you
+  click OK and restored on the next start.
 
 ## Data
 

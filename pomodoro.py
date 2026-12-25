@@ -93,6 +93,7 @@ class Settings:
     sessions_before_long_break: int = 4
     auto_start_breaks: bool = True
     auto_start_focus: bool = False
+    opacity_percent: int = 100  # window opacity (spec §2.2 slider: 20–100)
 
     def validate(self) -> None:
         """Raise ValueError if any value is out of range."""
@@ -109,6 +110,11 @@ class Settings:
             value = getattr(self, name)
             if not isinstance(value, bool):
                 raise ValueError(f"{name} must be a boolean, got {value!r}")
+        o = self.opacity_percent
+        if isinstance(o, bool) or not isinstance(o, int) or not 20 <= o <= 100:
+            raise ValueError(
+                f"opacity_percent must be an integer between 20 and 100, got {o!r}"
+            )
 
     def minutes_for(self, period: str) -> int:
         Period.check(period)
@@ -679,7 +685,8 @@ if GTK_AVAILABLE:
             super().__init__(application=app, title="Pomodoro")
             self.engine = engine
             self._hide = False            # view state: hide the countdown
-            self._opacity_percent = 100   # view state: window opacity
+            # View state: window opacity, restored from the persisted settings.
+            self._opacity_percent = self.engine.settings.opacity_percent
             self._poll_id = 0
             self._message_id = 0
             self._scale_bucket = None     # last applied UI-scale bucket
@@ -706,6 +713,7 @@ if GTK_AVAILABLE:
             _install_css(self._last_font_pt)
             self._build_widgets()
             self._render()
+            self.set_opacity(self._opacity_percent / 100.0)  # restored opacity
             # Size changes are detected by polling the allocation on frame
             # ticks: do_size_allocate vfunc overrides do not fire reliably
             # in this PyGObject/GTK combination.
@@ -1074,6 +1082,7 @@ if GTK_AVAILABLE:
                             sessions_spin.get_value_as_int()),
                         auto_start_breaks=breaks_check.get_active(),
                         auto_start_focus=focus_check.get_active(),
+                        opacity_percent=int(opacity_scale.get_value()),
                     ))
                 except ValueError as exc:
                     error.set_text(str(exc))
