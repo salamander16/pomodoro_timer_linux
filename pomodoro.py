@@ -610,7 +610,7 @@ class ReportData:
     end_date: str                   # YYYY-MM-DD, inclusive
     days: int                       # number of days in the window
     per_hour_avg: List[float]       # 24 values: avg focus min/day per hour
-    per_day: List[Tuple[str, float]]  # (YYYY-MM-DD, focus min) per window day
+    per_day_hours: List[Tuple[str, float]]  # (YYYY-MM-DD, focus hours)
     total_minutes: float
 
 
@@ -623,9 +623,9 @@ def compute_report(
     session's minutes over the hour buckets its start/end times overlap
     (see split_entry_minutes_by_hour) and average per day over the whole
     window — days without sessions count as zero. Per-day values sum the
-    `minutes` field per calendar day; every day in the window appears,
-    with 0.0 when nothing was logged. Entries with unparseable dates are
-    skipped.
+    `minutes` field per calendar day and convert the totals to hours;
+    every day in the window appears, with 0.0 when nothing was logged.
+    Entries with unparseable dates are skipped.
     """
     ReportPreset.check(preset)
     dated: List[Tuple[date, SessionEntry]] = []
@@ -647,17 +647,18 @@ def compute_report(
         for hour, minutes in split_entry_minutes_by_hour(entry).items():
             hour_totals[hour] += minutes
 
-    per_day = []
+    per_day_hours = []
     for offset in range(days):
         day = start + timedelta(days=offset)
-        per_day.append((day.isoformat(), totals_by_day.get(day, 0.0)))
+        minutes = totals_by_day.get(day, 0.0)
+        per_day_hours.append((day.isoformat(), minutes / 60.0))
     return ReportData(
         preset=preset,
         start_date=start.isoformat(),
         end_date=end.isoformat(),
         days=days,
         per_hour_avg=[total / days for total in hour_totals],
-        per_day=per_day,
+        per_day_hours=per_day_hours,
         total_minutes=sum(totals_by_day.values()),
     )
 
@@ -1499,7 +1500,7 @@ if GTK_AVAILABLE:
     class ReportWindow(Gtk.Window):
         """Report view (spec §5): a time-window preset dropdown and two
         cairo-drawn bar charts — average focus minutes per hour of day and
-        focus minutes per day. Focus sessions only (spec §2.5); all numbers
+        focus hours per day. Focus sessions only (spec §2.5); all numbers
         come from compute_report() in the logic core."""
 
         CHART_HEIGHT = 180
@@ -1551,9 +1552,9 @@ if GTK_AVAILABLE:
             self._hour_area.set_draw_func(self._draw_hour_chart)
             body.append(self._hour_area)
 
-            # Chart 2: focus minutes per day; scrolls horizontally when a
+            # Chart 2: focus hours per day; scrolls horizontally when a
             # long window would make the bars too thin to read.
-            body.append(self._chart_title("Focus time per day (min)"))
+            body.append(self._chart_title("Focus time per day (h)"))
             scrolled = Gtk.ScrolledWindow()
             scrolled.set_policy(Gtk.PolicyType.AUTOMATIC,
                                 Gtk.PolicyType.NEVER)
@@ -1602,8 +1603,8 @@ if GTK_AVAILABLE:
             self._hour_trend = gaussian_smooth_circular(
                 data.per_hour_avg, self.HOUR_TREND_SIGMA)
             self._day_trend = linear_trend_points(
-                [value for _day, value in data.per_day])
-            count = len(data.per_day)
+                [value for _day, value in data.per_day_hours])
+            count = len(data.per_day_hours)
             self._day_area.set_size_request(
                 max(400, count * self.DAY_BAR_MIN_W + 50), self.CHART_HEIGHT)
             plural = "day" if data.days == 1 else "days"
@@ -1629,8 +1630,9 @@ if GTK_AVAILABLE:
         def _draw_day_chart(self, _area, cr, width: int, height: int) -> None:
             if self._data is None:
                 return
-            values = [value for _day, value in self._data.per_day]
-            labels = [day[5:] for day, _value in self._data.per_day]  # MM-DD
+            values = [value for _day, value in self._data.per_day_hours]
+            # Date labels use MM-DD.
+            labels = [day[5:] for day, _value in self._data.per_day_hours]
             stride = max(1, math.ceil(len(values) / 8))
             _draw_bar_chart(
                 cr, width, height,

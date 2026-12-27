@@ -98,8 +98,9 @@ stored but not charted):
   to hour 10), then averaged per day over the whole window; days without
   sessions count as zero. "All time" spans the earliest to the latest
   logged day.
-- **Focus time per day** — one bar per day in the window (scrolls
-  horizontally for long ranges).
+- **Focus time per day** — one bar per day in **hours** (scrolls
+  horizontally for long ranges); for example, 90 focused minutes appears
+  as 1.5 hours.
 
 Both charts overlay an amber **trend line**:
 

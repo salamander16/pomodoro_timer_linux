@@ -510,17 +510,31 @@ class TestComputeReport(unittest.TestCase):
         data = compute_report(entries, ReportPreset.ALL_TIME,
                               date(2025, 1, 6))
         self.assertEqual(data.total_minutes, 25.0)
-        self.assertEqual(data.per_day, [("2025-01-06", 25.0)])
+        self.assertEqual(data.per_day_hours[0][0], "2025-01-06")
+        self.assertAlmostEqual(data.per_day_hours[0][1], 25.0 / 60.0)
+
+    def test_per_day_converts_minutes_to_hours(self):
+        entries = [
+            self.entry("2025-01-06", "09:00:00", "10:00:00",
+                       minutes=60),
+            self.entry("2025-01-06", "10:00:00", "10:30:00",
+                       minutes=30),
+        ]
+        data = compute_report(entries, ReportPreset.ALL_TIME,
+                              date(2025, 1, 6))
+        self.assertEqual(data.total_minutes, 90.0)
+        self.assertEqual(data.per_day_hours, [("2025-01-06", 1.5)])
 
     def test_per_day_covers_every_day_in_window(self):
         entries = [self.entry("2025-01-06", "09:00:00", "09:25:00")]
         data = compute_report(entries, ReportPreset.LAST_7_DAYS,
                               date(2025, 1, 10))
         self.assertEqual(data.days, 7)
-        self.assertEqual(len(data.per_day), 7)
-        self.assertEqual(data.per_day[0], ("2025-01-04", 0.0))
-        self.assertEqual(data.per_day[-1], ("2025-01-10", 0.0))
-        self.assertEqual(dict(data.per_day)["2025-01-06"], 25.0)
+        self.assertEqual(len(data.per_day_hours), 7)
+        self.assertEqual(data.per_day_hours[0], ("2025-01-04", 0.0))
+        self.assertEqual(data.per_day_hours[-1], ("2025-01-10", 0.0))
+        self.assertAlmostEqual(
+            dict(data.per_day_hours)["2025-01-06"], 25.0 / 60.0)
 
     def test_sessions_outside_window_excluded(self):
         entries = [
@@ -575,7 +589,7 @@ class TestComputeReport(unittest.TestCase):
         self.assertEqual(data.days, 7)
         self.assertEqual(data.total_minutes, 0.0)
         self.assertTrue(all(v == 0.0 for v in data.per_hour_avg))
-        self.assertTrue(all(v == 0.0 for _day, v in data.per_day))
+        self.assertTrue(all(v == 0.0 for _day, v in data.per_day_hours))
 
     def test_unknown_preset_rejected(self):
         with self.assertRaises(ValueError):
