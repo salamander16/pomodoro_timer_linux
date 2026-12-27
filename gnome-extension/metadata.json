@@ -1,0 +1,9 @@
+{
+  "uuid": "pomodoro-window@salamander16.github.io",
+  "name": "Pomodoro Window Behavior",
+  "description": "Starts the Pomodoro timer in the active monitor's bottom-right corner, keeps it above other windows, and shows it on all workspaces.",
+  "shell-version": ["50"],
+  "session-modes": ["user"],
+  "version": 1,
+  "url": "https://github.com/salamander16/pomodoro_timer_linux"
+}

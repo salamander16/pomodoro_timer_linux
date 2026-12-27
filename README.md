@@ -40,11 +40,11 @@ implementation code.
 - **Session progress dots** under the countdown: one dot per focus session
   before the long break — filled as you complete them, empty = still to
   come; all filled during the long break, reset afterwards.
-- **Always-on-top is not available**: GTK4 removed `set_keep_above()` and
-  GNOME/Wayland's `xdg-toplevel` protocol has no always-on-top for native
-  apps (it only works for X11/XWayland windows). This is an approved
-  deviation from spec §2.6 — a GNOME extension can pin the window
-  user-side if wanted.
+- **Native always-on-top is not available**: GTK4 removed
+  `set_keep_above()` and GNOME/Wayland's `xdg-toplevel` protocol has no
+  always-on-top for native apps (it only works for X11/XWayland windows).
+  An optional [GNOME Shell extension](gnome-extension/README.md) adds
+  bottom-right startup, always-on-top, and all-workspace visibility.
 - Dark theme with period colours (Focus blue, Short Break green, Long
   Break purple) on the status dot and label. Closing the window fully
   quits the app.
