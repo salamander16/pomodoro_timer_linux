@@ -1435,16 +1435,17 @@ class TestSettingsPersistence(unittest.TestCase):
     def test_engine_without_settings_path_does_no_io(self):
         log = SessionLog(Path(self.tmp.name) / "sessions.json")
         engine = PomodoroEngine(log=log)
-        with mock.patch("pomodoro.save_settings") as save_mock:
+        with mock.patch("pomodoro_app.engine.save_settings") as save_mock:
             engine.update_settings(Settings(focus_minutes=45))
         save_mock.assert_not_called()
 
     def test_engine_applies_settings_even_if_save_fails(self):
         log = SessionLog(Path(self.tmp.name) / "sessions.json")
         engine = PomodoroEngine(log=log, settings_path=self.path)
-        with mock.patch("pomodoro.save_settings",
-                        side_effect=OSError("disk full")):
+        with mock.patch("pomodoro_app.engine.save_settings",
+                        side_effect=OSError("disk full")) as save_mock:
             engine.update_settings(Settings(focus_minutes=45))
+        save_mock.assert_called_once()
         self.assertEqual(engine.settings.focus_minutes, 45)
 
 

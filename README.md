@@ -8,6 +8,8 @@ deviations from `spec.md` noted below.
 
 ```bash
 python3 pomodoro.py
+# or, from the repository root:
+python3 -m pomodoro_app
 ```
 
 Requires GTK 4 + PyGObject (Debian/Ubuntu: `sudo apt install python3-gi
@@ -38,10 +40,9 @@ verification steps.
 python3 -m unittest test_pomodoro -v   # or: pytest test_pomodoro.py
 ```
 
-116 tests cover the entire logic core (settings, session log, report
+141 tests cover the entire logic core (settings, session log, report
 formatting, report statistics, timer engine, sound chain). The GTK GUI is
-intentionally excluded from the suite; it is a thin view with no
-implementation code.
+intentionally excluded from this suite.
 
 ## The window
 
@@ -134,15 +135,21 @@ missing or corrupt files fall back to the defaults.
 
 ## Architecture
 
-`pomodoro.py` has two sections (see its module docstring):
+The implementation lives in `pomodoro_app/`; the root `pomodoro.py` is a
+compatibility launcher that preserves `python3 pomodoro.py` and the
+`from pomodoro import ...` compatibility path. This replaces the original
+single-file layout without changing the existing command or public imports.
 
-1. **Logic core** — `Period`, `Settings`, `SessionEntry`, `SessionLog`,
-   `PomodoroEngine`, `play_notification_sound`, `format_report`,
-   `compute_report` / `split_entry_minutes_by_hour` / `preset_date_range`
-   (report statistics). Pure stdlib, no GUI toolkit; clocks and notifier
-   are injectable, so everything is deterministically unit-tested.
-2. **GUI** — `PomodoroApp` / `PomodoroWindow` / `ReportWindow`, a thin
-   GTK 4 view that only builds widgets, renders engine state and forwards
-   events to the engine. Polling uses `GLib.timeout_add`; styling uses a
-   GTK CSS provider; the countdown and the report bar charts are
-   cairo-drawn `GtkDrawingArea`s.
+- `models.py` — shared period, settings, session, and report data models.
+- `storage.py` — JSON settings and session-log persistence.
+- `engine.py` — timer state, period transitions, and close-time persistence.
+- `reports.py` — report formatting, statistics, and trend calculations.
+- `formatting.py` and `sound.py` — countdown formatting and sound fallback.
+- `launcher.py` and `__main__.py` — startup and `python3 -m pomodoro_app`.
+- `gui/` — guarded GTK modules for the application, main window, report
+  window, CSS, and cairo charts. `gui/gtk.py` centralizes optional imports.
+
+The logic modules remain pure stdlib and importable without GTK. GUI
+imports and class definitions are guarded by `GTK_AVAILABLE`. Existing
+tests import through the root compatibility module; settings-save mocks
+target the engine module's own namespace.
