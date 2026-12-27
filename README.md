@@ -71,8 +71,11 @@ implementation code.
 
 - Focus 25 min / short break 5 min / long break 15 min; long break after
   N = 4 focus sessions (all configurable); cycle restarts at Focus.
-- Start/Pause toggle: resuming keeps the remaining time; only completed
-  sessions are logged (a paused, unfinished session never reaches the log).
+- Start/Pause toggle: resuming keeps the remaining time; pausing and
+  resuming do not write or remove partial log entries.
+- Window close: an unfinished focus session is saved once with its elapsed
+  time rounded down to whole minutes, whether it is running or paused.
+  Completed sessions are logged once.
 - Hide-time toggle shows `--:--` while the timer keeps running.
 - End of period: log the session, play a sound (`canberra-gtk-play` →
   `paplay` → `aplay` → desktop bell), show "Time is up, `<period>` starts
@@ -118,9 +121,12 @@ and total focus minutes.
 
 ## Data
 
-Completed sessions are appended to `~/.local/share/pomodoro/sessions.json`
-(`$XDG_DATA_HOME` is respected). Each entry:
+Completed sessions and partial focus time are stored in
+`~/.local/share/pomodoro/sessions.json` (`$XDG_DATA_HOME` is respected).
+Each entry:
 `{date: YYYY-MM-DD, start: HH:MM:SS, end: HH:MM:SS, period, minutes}`.
+Partial entries use whole minutes rounded down from the focused elapsed
+time; completed sessions retain their configured whole-minute durations.
 
 Settings are stored in `~/.config/pomodoro/settings.json`
 (`$XDG_CONFIG_HOME` is respected) whenever you confirm the settings panel;

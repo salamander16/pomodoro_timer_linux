@@ -177,7 +177,7 @@ def save_settings(settings: Settings, path: Path) -> None:
 
 @dataclass(frozen=True)
 class SessionEntry:
-    """One completed session as stored in the JSON log (spec §2.5)."""
+    """One completed session or partial focus period saved on window close."""
 
     date: str     # YYYY-MM-DD
     start: str    # HH:MM:SS
@@ -225,7 +225,7 @@ def default_log_path() -> Path:
 
 
 class SessionLog:
-    """JSON file store for completed sessions."""
+    """JSON file store for completed sessions and partial focus time."""
 
     def __init__(self, path: Optional[Path] = None) -> None:
         self.path = Path(path) if path is not None else default_log_path()
@@ -249,7 +249,7 @@ class SessionLog:
         return entries
 
     def append(self, entry: SessionEntry) -> None:
-        """Append one completed session and persist the log."""
+        """Append one session and persist the log."""
         entries = self.load()
         entries.append(entry)
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -382,6 +382,9 @@ class PomodoroEngine:
         self.focus_count = 0  # completed focus sessions in the current cycle
         self._last_mono = self._mono()
         self._session_start_wall: Optional[datetime] = None
+        self._session_initial_remaining: Optional[float] = None
+        self._pause_wall: Optional[datetime] = None
+        self._close_saved = False
 
     # -- derived state ---------------------------------------------------
 
@@ -402,16 +405,31 @@ class PomodoroEngine:
         """Start a fresh session, or resume the remaining time after a pause."""
         if self.running:
             return
+        self._pause_wall = None
         if self._session_start_wall is None:
             self._session_start_wall = self._wall()
+            self._session_initial_remaining = self._remaining
         self._last_mono = self._mono()
         self.running = True
 
     def pause(self) -> None:
-        """Pause the countdown. The unfinished session is never logged:
-        only completed sessions are appended to the log (spec §2.2)."""
+        """Pause the countdown without logging partial session time."""
+        if not self.running:
+            return
+        now = self._mono()
+        self._remaining = max(0.0, self._remaining - (now - self._last_mono))
+        self._last_mono = now
         self.running = False
-        self._last_mono = self._mono()
+        self._pause_wall = self._wall()
+
+    def close(self) -> None:
+        """Save an unfinished focus session once, using whole minutes."""
+        if self._close_saved:
+            return
+        if self.running:
+            self.pause()
+        self._save_partial_focus_on_close()
+        self._close_saved = True
 
     def toggle(self) -> None:
         """The single Start/Pause toggle button."""
@@ -419,6 +437,23 @@ class PomodoroEngine:
             self.pause()
         else:
             self.start()
+
+    def _save_partial_focus_on_close(self) -> None:
+        if (self.period != Period.FOCUS
+                or self._session_start_wall is None
+                or self._session_initial_remaining is None):
+            return
+        elapsed = self._session_initial_remaining - self._remaining
+        elapsed = min(max(0.0, elapsed), self._session_initial_remaining)
+        if elapsed <= 0:
+            return
+        entry = SessionEntry.create(
+            period=Period.FOCUS,
+            minutes=math.floor(elapsed / 60.0),
+            start_dt=self._session_start_wall,
+            end_dt=self._pause_wall or self._wall(),
+        )
+        self.log.append(entry)
 
     # -- time advance ------------------------------------------------------
 
@@ -463,6 +498,8 @@ class PomodoroEngine:
         self.period = next_period
         self._remaining = float(self.settings.duration_seconds(next_period))
         self._session_start_wall = None
+        self._session_initial_remaining = None
+        self._pause_wall = None
         self.running = False
         if auto_start:
             self.start()
@@ -1087,6 +1124,7 @@ if GTK_AVAILABLE:
             # in this PyGObject/GTK combination.
             self.main_box.add_tick_callback(self._on_tick)
             self._poll_id = GLib.timeout_add(self.POLL_MS, self._poll)
+            self.connect("close-request", self._on_close_request)
             self.connect("destroy", self._on_destroy)
 
         # -- construction (display only) ----------------------------------
@@ -1335,7 +1373,14 @@ if GTK_AVAILABLE:
             self._message_id = 0
             return False  # one-shot timeout
 
+        def _on_close_request(self, _window) -> bool:
+            self.engine.close()  # save before the window disappears
+            return False  # allow the close
+
         def _on_destroy(self, _window) -> None:
+            # Fallback for shutdown paths without close-request. Engine close
+            # is idempotent, so a preceding close-request cannot duplicate it.
+            self.engine.close()
             if self._poll_id:
                 GLib.source_remove(self._poll_id)
                 self._poll_id = 0

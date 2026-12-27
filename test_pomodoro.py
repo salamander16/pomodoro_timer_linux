@@ -795,6 +795,116 @@ class TestEngineCountdown(EngineTestCase):
 
 
 # ---------------------------------------------------------------------------
+# Engine: partial focus persistence on window close
+# ---------------------------------------------------------------------------
+
+class TestClosePartialFocusLogging(EngineTestCase):
+    def advance(self, seconds):
+        self.mono.advance(seconds)
+        self.wall.advance(seconds)
+
+    def test_close_running_focus_saves_floored_whole_minutes(self):
+        engine = self.make_engine()
+        engine.start()
+        self.advance(10 * 60)
+        engine.tick()
+        self.advance(30)  # close includes time since the last tick
+        engine.close()
+
+        entries = self.log.load()
+        self.assertEqual(len(entries), 1)
+        entry = entries[0]
+        self.assertEqual(entry.minutes, 10)  # floor(10.5), not 10.5 or 11
+        self.assertIsInstance(entry.minutes, int)
+        self.assertEqual(entry.start, "09:00:00")
+        self.assertEqual(entry.end, "09:10:30")
+        self.assertEqual(engine.remaining_seconds, 25 * 60 - 630)
+
+        report = compute_report(entries, ReportPreset.ALL_TIME,
+                                date(2025, 1, 6))
+        self.assertAlmostEqual(report.per_day_hours[0][1], 10 / 60.0)
+        engine.close()
+        self.assertEqual(self.log.load(), entries)
+
+    def test_pause_does_not_log_and_close_after_pause_saves(self):
+        engine = self.make_engine()
+        engine.start()
+        self.advance(10 * 60)
+        engine.tick()
+        engine.pause()
+        self.assertEqual(self.log.load(), [])
+
+        self.advance(5 * 60)  # paused gap before closing
+        engine.close()
+        entries = self.log.load()
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].minutes, 10)
+        self.assertEqual(entries[0].end, "09:10:00")  # pause, not close time
+
+    def test_resume_does_not_log_and_close_saves_cumulative_total(self):
+        engine = self.make_engine()
+        engine.start()
+        self.advance(10 * 60)
+        engine.tick()
+        engine.pause()
+        self.advance(5 * 60)
+        engine.start()
+        self.assertEqual(self.log.load(), [])
+
+        self.advance(5 * 60)
+        engine.tick()
+        engine.close()
+        entries = self.log.load()
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].minutes, 15)
+        self.assertEqual(entries[0].start, "09:00:00")
+        self.assertEqual(entries[0].end, "09:20:00")
+
+    def test_resume_and_close_preserve_existing_log_entries(self):
+        existing = SessionEntry("2025-01-05", "08:00:00", "08:25:00",
+                                Period.FOCUS, 25)
+        self.log.append(existing)
+        engine = self.make_engine()
+        engine.start()
+        self.advance(5 * 60)
+        engine.tick()
+        engine.pause()
+        self.assertEqual(self.log.load(), [existing])
+
+        engine.start()
+        self.assertEqual(self.log.load(), [existing])
+        engine.close()
+        entries = self.log.load()
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[0], existing)
+        self.assertEqual(entries[1].minutes, 5)
+
+    def test_positive_subminute_close_stores_zero_floor(self):
+        engine = self.make_engine()
+        engine.start()
+        self.advance(30)
+        engine.tick()
+        engine.close()
+        entries = self.log.load()
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].minutes, 0)
+        self.assertIsInstance(entries[0].minutes, int)
+
+    def test_close_without_a_started_session_logs_nothing(self):
+        engine = self.make_engine()
+        engine.close()
+        self.assertEqual(self.log.load(), [])
+
+    def test_break_close_does_not_save_partial_time(self):
+        engine = self.make_engine()
+        self.run_to_completion(engine)  # focus completes; break auto-starts
+        self.advance(60)
+        engine.tick()
+        engine.close()
+        self.assertEqual([e.period for e in self.log.load()], [Period.FOCUS])
+
+
+# ---------------------------------------------------------------------------
 # Engine: completion and end-of-period workflow (spec §2.4)
 # ---------------------------------------------------------------------------
 
@@ -827,13 +937,15 @@ class TestEngineCompletion(EngineTestCase):
         self.assertEqual(transition.message,
                          "Time is up, Short Break starts now")
 
-    def test_paused_unfinished_session_is_never_logged(self):
+    def test_paused_unfinished_session_is_not_logged_before_close(self):
         engine = self.make_engine()
         engine.start()
         self.mono.advance(10 * 60)
+        self.wall.advance(10 * 60)
         engine.tick()
         engine.pause()
-        # never resumed: advancing far past the end logs nothing
+        self.assertEqual(self.log.load(), [])
+
         self.mono.advance(60 * 60)
         self.assertIsNone(engine.tick())
         self.assertEqual(self.log.load(), [])
@@ -843,11 +955,16 @@ class TestEngineCompletion(EngineTestCase):
         engine = self.make_engine()
         engine.start()
         self.mono.advance(10 * 60)
+        self.wall.advance(10 * 60)
         engine.tick()
         engine.pause()
+        self.assertEqual(self.log.load(), [])
+
         self.mono.advance(5 * 60)  # paused time is not counted
+        self.wall.advance(5 * 60)
         engine.start()
-        self.wall.advance(10 * 60)  # wall clock moves on regardless
+        # Pause and resume do not write partial entries.
+        self.assertEqual(self.log.load(), [])
         self.mono.advance(15 * 60 + 1)
         self.wall.advance(15 * 60 + 1)
         transition = engine.tick()
@@ -856,6 +973,7 @@ class TestEngineCompletion(EngineTestCase):
         self.assertEqual(len(entries), 1)
         self.assertEqual(entries[0].minutes, 25)  # configured, not partial
         self.assertEqual(entries[0].start, "09:00:00")  # original start kept
+        self.assertEqual(entries[0].end, "09:30:01")
 
     def test_notifier_failure_does_not_break_completion(self):
         def bad_notifier():
