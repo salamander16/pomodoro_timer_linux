@@ -14,6 +14,24 @@ Requires GTK 4 + PyGObject (Debian/Ubuntu: `sudo apt install python3-gi
 gir1.2-gtk-4.0` — already present on most Ubuntu desktops). Runs natively
 on Wayland. The window starts at 250×160.
 
+## Compatibility
+
+| Component | Target | Not supported as-is |
+| --- | --- | --- |
+| Timer application | Linux with Python 3, GTK 4, PyGObject, and cairo | Windows and macOS |
+| Optional window-behavior extension | Linux distributions running GNOME Shell 50 | Windows, macOS, non-GNOME desktops, and other GNOME versions |
+
+The timer can run on non-GNOME Linux desktops, such as KDE Plasma or XFCE,
+when its dependencies are available. The extension cannot provide
+bottom-right positioning, always-on-top, or all-workspace visibility there.
+Other GNOME versions may need code and metadata changes and must be tested
+separately.
+
+Automated tests cover window matching and geometry, but they do not replace
+a live test in the target GNOME Shell session. See the
+[extension guide](gnome-extension/README.md) for installation and
+verification steps.
+
 ## Test
 
 ```bash
