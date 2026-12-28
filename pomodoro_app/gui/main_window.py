@@ -298,16 +298,30 @@ if GTK_AVAILABLE:
 
         def _draw_countdown(self, _area, cr, width: int, height: int) -> None:
             """Render the countdown centered, at a font size that fits the
-            current cell (recomputed every frame, so it always fits)."""
+            current cell (recomputed every frame, so it always fits).
+
+            The origin derives from the text's advance width and from a
+            fixed reference ink box ("0"), never from the shown text's own
+            ink extents: digit glyphs differ slightly in ink width,
+            height and bearing ("1" vs "8"), so ink-based centering
+            nudged the digits by up to a few pixels on every digit
+            change. The advance width is identical for every fixed-width
+            "MM:SS" string, so the origin now depends only on the cell
+            size — the digits stay perfectly still while counting and
+            only move when the window shape changes. (The hidden "--:--"
+            keeps the same origin too; its shorter dashes simply sit a
+            little lower than centered digits.)"""
             text = self._countdown_text
             if not text:
                 return
             cr.select_font_face("monospace", cairo.FONT_SLANT_NORMAL,
                                 cairo.FONT_WEIGHT_BOLD)
             cr.set_font_size(_countdown_font_px(width, height))
-            xb, yb, tw, th, _xa, _ya = cr.text_extents(text)
+            _xb, _yb, _tw, _th, x_advance, _ya = cr.text_extents(text)
+            _rxb, ref_yb, _rw, ref_h, _rxa, _rya = cr.text_extents("0")
             cr.set_source_rgb(0.902, 0.902, 0.902)  # FG #e6e6e6
-            cr.move_to((width - tw) / 2 - xb, (height - th) / 2 - yb)
+            cr.move_to((width - x_advance) / 2,
+                       (height - ref_h) / 2 - ref_yb)
             cr.show_text(text)
 
         def _show_message(self, text: str) -> None:
