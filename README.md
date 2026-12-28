@@ -16,6 +16,19 @@ Requires GTK 4 + PyGObject (Debian/Ubuntu: `sudo apt install python3-gi
 gir1.2-gtk-4.0` — already present on most Ubuntu desktops). Runs natively
 on Wayland. The window starts at 250×160.
 
+### Tomato dock icon
+
+On GNOME, the sidebar icon comes from a freedesktop desktop entry. Install
+the tomato icon and matching launcher for the current user (no `sudo`) with:
+
+```bash
+python3 -m pomodoro_app.desktop_entry
+```
+
+Restart the timer if it is already running, then launch **Pomodoro Timer**
+from Activities. Re-run the installer after moving the checkout so the
+launcher points to the new location.
+
 ## Compatibility
 
 | Component | Target | Not supported as-is |

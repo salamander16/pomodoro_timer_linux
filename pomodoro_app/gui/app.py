@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Optional
 
 from .gtk import GTK_AVAILABLE, Gdk, Gtk
+from .. import APPLICATION_ICON, APPLICATION_ID
 from ..engine import PomodoroEngine
 
 
@@ -14,8 +15,8 @@ if GTK_AVAILABLE:
         """Application shell; owns the single PomodoroWindow."""
 
         def __init__(self, engine: PomodoroEngine) -> None:
-            super().__init__(
-                application_id="io.github.salamander16.PomodoroTimer")
+            super().__init__(application_id=APPLICATION_ID)
+            Gtk.Window.set_default_icon_name(APPLICATION_ICON)
             try:
                 # Built-in widgets the CSS does not cover (dropdown
                 # popovers, scrollbars) follow the dark theme.

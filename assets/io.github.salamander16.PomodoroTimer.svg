@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>Pomodoro tomato</title>
+  <path d="M65 36c-2-11 2-20 11-26" fill="none" stroke="#2e7d32" stroke-width="7" stroke-linecap="round"/>
+  <path d="M64 39C45 27 25 40 19 60c-8 27 14 50 45 54 31-4 53-27 45-54-6-20-26-33-45-21Z" fill="#e53935" stroke="#b71c1c" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M64 45C50 44 38 36 33 25c14 0 26 6 34 16 3-12 12-21 25-25 1 13-6 24-18 31 13-1 24 4 31 14-12 7-25 6-35-1 1 12-4 23-14 30-7-11-8-23-3-34-12 7-25 8-37 2 7-11 19-16 32-13Z" fill="#43a047" stroke="#2e7d32" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M35 58c-5 8-5 18-1 26" fill="none" stroke="#ff8a80" stroke-width="7" stroke-linecap="round" opacity=".8"/>
+</svg>
