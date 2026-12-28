@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Compatibility imports and launcher for the Pomodoro timer.
 
 The implementation lives in pomodoro_app; this module preserves the public
