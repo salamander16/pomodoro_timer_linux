@@ -1040,6 +1040,89 @@ class TestEngineCompletion(EngineTestCase):
 
 
 # ---------------------------------------------------------------------------
+# Engine: skipping the current period
+# ---------------------------------------------------------------------------
+
+class TestEngineSkip(EngineTestCase):
+    def test_skip_focus_saves_partial_session_and_moves_to_break(self):
+        engine = self.make_engine(Settings(auto_start_breaks=False,
+                                           sessions_before_long_break=1))
+        engine.start()
+        self.mono.advance(10 * 60 + 30)
+        self.wall.advance(10 * 60 + 30)
+        engine.tick()
+
+        transition = engine.skip()
+
+        self.assertEqual(transition.finished_period, Period.FOCUS)
+        self.assertEqual(transition.next_period, Period.SHORT_BREAK)
+        self.assertIsNone(transition.entry)  # not a completed-period entry
+        self.assertEqual(engine.period, Period.SHORT_BREAK)
+        self.assertEqual(engine.remaining_seconds, 5 * 60)
+        self.assertEqual(engine.focus_count, 0)
+        self.assertFalse(engine.running)
+        entries = self.log.load()
+        self.assertEqual(len(entries), 1)
+        entry = entries[0]
+        self.assertEqual(entry.period, Period.FOCUS)
+        self.assertEqual(entry.minutes, 10)  # floor(10.5), as on window close
+        self.assertEqual(entry.start, "09:00:00")
+        self.assertEqual(entry.end, "09:10:30")
+        report = compute_report(entries, ReportPreset.ALL_TIME,
+                                date(2025, 1, 6))
+        self.assertEqual(report.total_minutes, 10)
+        self.assertEqual(self.notifier_calls, [])
+        engine.close()  # the saved partial entry must not be duplicated
+        self.assertEqual(self.log.load(), entries)
+
+    def test_skip_break_returns_to_focus_without_completing_it(self):
+        engine = self.make_engine(Settings(auto_start_breaks=False,
+                                           auto_start_focus=False))
+        self.run_to_completion(engine)  # completed focus -> waiting short break
+
+        transition = engine.skip()
+
+        self.assertEqual(transition.finished_period, Period.SHORT_BREAK)
+        self.assertEqual(transition.next_period, Period.FOCUS)
+        self.assertIsNone(transition.entry)
+        self.assertEqual(engine.period, Period.FOCUS)
+        self.assertEqual(engine.focus_count, 1)
+        self.assertFalse(engine.running)
+        self.assertEqual([e.period for e in self.log.load()], [Period.FOCUS])
+        self.assertEqual(len(self.notifier_calls), 1)  # only natural completion
+
+    def test_skip_long_break_restarts_cycle(self):
+        engine = self.make_engine(Settings(sessions_before_long_break=1,
+                                           auto_start_breaks=False))
+        self.run_to_completion(engine)
+        self.assertEqual(engine.period, Period.LONG_BREAK)
+        self.assertEqual(engine.focus_count, 1)
+
+        transition = engine.skip()
+
+        self.assertEqual(transition.next_period, Period.FOCUS)
+        self.assertEqual(engine.focus_count, 0)
+
+    def test_skip_honors_auto_start_for_focus_and_breaks(self):
+        engine = self.make_engine(Settings(auto_start_breaks=True,
+                                           auto_start_focus=True))
+
+        to_break = engine.skip()
+        self.assertEqual(to_break.next_period, Period.SHORT_BREAK)
+        self.assertTrue(to_break.auto_start)
+        self.assertTrue(engine.running)
+        self.assertEqual(engine.remaining_seconds, 5 * 60)
+
+        to_focus = engine.skip()
+        self.assertEqual(to_focus.next_period, Period.FOCUS)
+        self.assertTrue(to_focus.auto_start)
+        self.assertTrue(engine.running)
+        self.assertEqual(engine.remaining_seconds, 25 * 60)
+        self.assertEqual(self.log.load(), [])
+        self.assertEqual(self.notifier_calls, [])
+
+
+# ---------------------------------------------------------------------------
 # Engine: period cycle (spec §2.1)
 # ---------------------------------------------------------------------------
 

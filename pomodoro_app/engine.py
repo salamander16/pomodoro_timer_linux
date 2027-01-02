@@ -15,11 +15,14 @@ from .storage import SessionLog, save_settings
 
 @dataclass(frozen=True)
 class Transition:
-    """Outcome of a completed period, handed from the engine to the view."""
+    """Outcome of a period change, handed from the engine to the view.
+
+    ``entry`` is ``None`` when the period was skipped rather than completed.
+    """
 
     finished_period: str
     next_period: str
-    entry: SessionEntry
+    entry: Optional[SessionEntry]
     auto_start: bool
     message: str
 
@@ -122,6 +125,44 @@ class PomodoroEngine:
         else:
             self.start()
 
+    def skip(self) -> Transition:
+        """Skip the current focus session or break without completing it.
+
+        Elapsed focus time is saved like window close, using whole minutes,
+        so it remains visible in reports without counting as a completed
+        Pomodoro. Skipped breaks and unstarted focus sessions are not logged,
+        and no completion sound is played. The next period follows the same
+        auto-start settings as a naturally completed period.
+        """
+        if self.running:
+            # Account for elapsed time before saving and clearing the current
+            # period, so the partial entry includes time since the last tick.
+            self.pause()
+        # Reuse the close-time persistence rules for an unfinished focus
+        # session. This is a no-op for breaks and sessions with no elapsed time.
+        self._save_partial_focus_on_close()
+        finished = self.period
+        next_period = self._next_period(finished, count_focus=False)
+        auto_start = self.settings.auto_start_for(next_period)
+
+        self.period = next_period
+        self._remaining = float(self.settings.duration_seconds(next_period))
+        self._session_start_wall = None
+        self._session_initial_remaining = None
+        self._pause_wall = None
+        self.running = False
+        self._last_mono = self._mono()
+        if auto_start:
+            self.start()
+
+        return Transition(
+            finished,
+            next_period,
+            None,
+            auto_start,
+            f"Skipped to {Period.display_name(next_period)}",
+        )
+
     def _save_partial_focus_on_close(self) -> None:
         if (self.period != Period.FOCUS
                 or self._session_start_wall is None
@@ -190,9 +231,10 @@ class PomodoroEngine:
 
         return Transition(finished, next_period, entry, auto_start, message)
 
-    def _next_period(self, finished: str) -> str:
+    def _next_period(self, finished: str, count_focus: bool = True) -> str:
         if finished == Period.FOCUS:
-            self.focus_count += 1
+            if count_focus:
+                self.focus_count += 1
             if self.focus_count >= self.settings.sessions_before_long_break:
                 return Period.LONG_BREAK
             return Period.SHORT_BREAK
