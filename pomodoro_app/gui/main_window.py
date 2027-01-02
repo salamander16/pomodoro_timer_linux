@@ -18,7 +18,7 @@ if GTK_AVAILABLE:
 
         Frameless compact widget: top bar (period dot + name, hide-time
         toggle, close "x"), countdown whose font scales with the window,
-        message line, bottom row (centered Start/Pause, right-side skip icon
+        message line, bottom row (centered Start/Pause, adjacent skip icon,
         and resize grip).
         Dragging anywhere moves the window (GtkWindowHandle). The opacity
         slider and the Report button live inside the settings panel; the
@@ -158,18 +158,19 @@ if GTK_AVAILABLE:
             self.message.set_halign(Gtk.Align.CENTER)
             self.message.set_visible(False)
 
-            # Bottom row: CenterBox centers Start/Pause against the full
-            # window width, while skip and the resize grip stay together at
-            # the right corner. A plain Box would center the button only in
-            # the space left of the grip, making it visibly offset from the
-            # session dots.
+            # Bottom row: the outer CenterBox keeps Start/Pause centered.
+            # The expanding end row puts skip at its start (next to
+            # Start/Pause), while a spacer pushes the grip to the far right.
+            # Skip therefore does not contribute to the centered widget's
+            # width.
             bottom = Gtk.CenterBox()
             bottom.set_hexpand(True)
             self.skip_button = self._flat_button("⏭", self._on_skip,
                                                  scale=True)
             self.skip_button.add_css_class("big")
             self.skip_button.set_tooltip_text("Skip focus session or break")
-            self.skip_button.set_halign(Gtk.Align.END)
+            self.skip_button.set_halign(Gtk.Align.START)
+            self.skip_button.set_margin_start(4)
             self.toggle_button = self._flat_button("Start", self._on_toggle,
                                                    scale=True)
             self.toggle_button.add_css_class("start")  # 200% size
@@ -183,7 +184,11 @@ if GTK_AVAILABLE:
             drag.connect("drag-begin", self._on_grip_drag_begin)
             end_controls = Gtk.Box(
                 orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+            end_controls.set_hexpand(True)
             end_controls.append(self.skip_button)
+            end_spacer = Gtk.Label()
+            end_spacer.set_hexpand(True)
+            end_controls.append(end_spacer)
             end_controls.append(self.grip)
             bottom.set_center_widget(self.toggle_button)
             bottom.set_end_widget(end_controls)
