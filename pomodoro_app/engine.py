@@ -70,7 +70,14 @@ class PomodoroEngine:
         return max(0.0, self._remaining)
 
     def display_time(self, hide: bool = False) -> str:
-        return format_display(self.remaining_seconds, hide)
+        """Countdown text for the view.
+
+        A paused session always shows its remaining time, even when the
+        hide preference is on; the preference applies again once the
+        countdown resumes (or before a session has started).
+        """
+        paused = not self.running and self.is_session_active()
+        return format_display(self.remaining_seconds, hide and not paused)
 
     def is_session_active(self) -> bool:
         """True while a session is running or paused (started, not finished)."""

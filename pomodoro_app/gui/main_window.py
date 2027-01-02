@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Optional
 
 from .gtk import GTK_AVAILABLE, Gdk, GLib, Gtk, Pango, cairo
-from ..engine import PomodoroEngine
+from ..engine import PomodoroEngine, Transition
 from ..models import Period, Settings
 
 
@@ -39,7 +39,11 @@ if GTK_AVAILABLE:
         def __init__(self, app: "PomodoroApp", engine: PomodoroEngine) -> None:
             super().__init__(application=app, title="Pomodoro")
             self.engine = engine
-            self._hide = False            # view state: hide the countdown
+            self._hide_focus = False      # view state: hide countdown in focus
+            self._hide_break = False      # view state: hide countdown in breaks
+            # View state: force the focus countdown visible after a break
+            # until the focus session starts running (auto-start off).
+            self._force_show_focus = False
             # View state: window opacity, restored from the persisted settings.
             self._opacity_percent = self.engine.settings.opacity_percent
             self._poll_id = 0
@@ -185,9 +189,40 @@ if GTK_AVAILABLE:
             self.engine.toggle()
             self._render()
 
+        @property
+        def _hide(self) -> bool:
+            """Hide state for the current period type (focus vs break)."""
+            if Period.is_break(self.engine.period):
+                return self._hide_break
+            return self._hide_focus
+
         def _on_hide_toggle(self, _button) -> None:
-            self._hide = not self._hide
+            # An explicit toggle overrides any post-break force-show.
+            self._force_show_focus = False
+            if Period.is_break(self.engine.period):
+                self._hide_break = not self._hide_break
+            else:
+                self._hide_focus = not self._hide_focus
             self._render()
+
+        def _on_transition(self, transition: Transition) -> None:
+            """Apply hide-state rules when the period changes.
+
+            A break always starts with the time revealed. When a break
+            ends, a hidden break timer carries over to the focus timer;
+            a revealed one leaves the focus hide setting untouched.
+            After a break the focus time stays visible until the session
+            starts running — but only when auto-start is off; with
+            auto-start the session begins immediately and the hide
+            setting applies at once.
+            """
+            if Period.is_break(transition.next_period):
+                self._hide_break = False
+                self._force_show_focus = False
+            elif Period.is_break(transition.finished_period):
+                if self._hide_break:
+                    self._hide_focus = True
+                self._force_show_focus = not transition.auto_start
 
         def _on_opacity(self, value: float) -> None:
             # Apply to the window itself so the background becomes
@@ -255,22 +290,31 @@ if GTK_AVAILABLE:
         def _poll(self) -> bool:
             transition = self.engine.tick()
             if transition is not None:
+                self._on_transition(transition)
                 self._show_message(transition.message)
             self._render()
             return True  # keep the GLib timeout running
 
         def _render(self) -> None:
             period = self.engine.period
+            # The post-break force-show ends as soon as the focus session
+            # is running; from then on the hide setting applies again.
+            if self.engine.running:
+                self._force_show_focus = False
+            force_show = (self._force_show_focus
+                          and not Period.is_break(period))
+            effective_hide = self._hide and not force_show
             period_class = "period-" + period
             self.dot.set_css_classes(["dot", period_class])
             self.status.set_css_classes(["status", period_class])
             self.status.set_text(Period.display_name(period).upper())
-            self._countdown_text = self.engine.display_time(hide=self._hide)
+            self._countdown_text = self.engine.display_time(
+                hide=effective_hide)
             self.countdown.queue_draw()
             self.toggle_button.set_label(
                 "Pause" if self.engine.running else "Start")
             self.hide_button.set_label(
-                "Show time" if self._hide else "Hide time")
+                "Show time" if effective_hide else "Hide time")
             self._render_dots()
 
         def _render_dots(self) -> None:

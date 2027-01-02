@@ -793,6 +793,44 @@ class TestEngineCountdown(EngineTestCase):
         self.assertEqual(engine.display_time(hide=True), "--:--")
         self.assertEqual(engine.display_time(hide=False), "24:00")
 
+    def test_hide_time_applies_before_first_start(self):
+        engine = self.make_engine()
+        self.assertFalse(engine.is_session_active())
+        self.assertEqual(engine.display_time(hide=True), "--:--")
+
+    def test_pause_shows_time_even_when_hidden(self):
+        engine = self.make_engine()
+        engine.start()
+        self.mono.advance(60)
+        engine.tick()
+        engine.pause()
+        self.assertFalse(engine.running)
+        self.assertTrue(engine.is_session_active())
+        self.assertEqual(engine.display_time(hide=True), "24:00")
+        # time passes while paused: the shown time stays frozen
+        self.mono.advance(300)
+        engine.tick()
+        self.assertEqual(engine.display_time(hide=True), "24:00")
+
+    def test_resume_restores_hide_preference(self):
+        engine = self.make_engine()
+        engine.start()
+        self.mono.advance(60)
+        engine.tick()
+        engine.pause()
+        self.assertEqual(engine.display_time(hide=True), "24:00")
+        engine.start()
+        self.assertEqual(engine.display_time(hide=True), "--:--")
+        self.assertEqual(engine.display_time(hide=False), "24:00")
+
+    def test_shown_time_keeps_showing_while_paused(self):
+        engine = self.make_engine()
+        engine.start()
+        self.mono.advance(60)
+        engine.tick()
+        engine.pause()
+        self.assertEqual(engine.display_time(hide=False), "24:00")
+
 
 # ---------------------------------------------------------------------------
 # Engine: partial focus persistence on window close
